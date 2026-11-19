@@ -455,6 +455,13 @@ impl Follower {
     }
 }
 
+/// Whether `tree`, a statement, is a `let` statement with no `;` after it.
+fn is_unterminated_let(tree: tt::TokenTreesView<'_>) -> bool {
+    let mut it = tree.iter();
+    matches!(it.next(), Some(tt::TtElement::Leaf(tt::Leaf::Ident(ident))) if ident.sym == sym::let_ && ident.is_raw.no())
+        && !matches!(it.last(), Some(tt::TtElement::Leaf(tt::Leaf::Punct(tt::Punct { char: ';', .. }))))
+}
+
 fn expand_var(
     ctx: &mut ExpandCtx<'_>,
     v: &MetaVar,
@@ -476,8 +483,19 @@ fn expand_var(
                 Fragment::Tokens { tree, origin: TokensOrigin::Grouped } => {
                     let mut span = id;
                     marker(&mut span);
+                    let tree = tree.strip_invisible();
                     builder.open(tt::DelimiterKind::Invisible, span);
-                    builder.extend_with_tt_alone(tree.strip_invisible());
+                    builder.extend_with_tt_alone(tree);
+                    // A `let` statement is whole to rustc, which wants no `;` after one a
+                    // `$s:stmt` took; our parser reads tokens, so the group has the `;` it
+                    // would want.
+                    if is_unterminated_let(tree) {
+                        builder.push(tt::Leaf::Punct(tt::Punct {
+                            span,
+                            char: ';',
+                            spacing: tt::Spacing::Alone,
+                        }));
+                    }
                     builder.close(span);
                 }
                 Fragment::Tokens { tree, origin: TokensOrigin::Raw | TokensOrigin::Ast } => {

@@ -1159,6 +1159,19 @@ fn match_meta_var<'t>(
     delim_span: DelimSpan,
 ) -> ValueResult<Fragment<'t>, MatchError> {
     let fragment = match kind {
+        // A statement an earlier expansion transcribed is one to rustc, whatever it holds: a
+        // `let` with the `;` that expansion gave it, which no statement's own parse takes.
+        MetaVarKind::Stmt
+            if matches!(
+                input.peek(),
+                Some(TtElement::Subtree(sub, _)) if sub.delimiter.kind == tt::DelimiterKind::Invisible
+            ) =>
+        {
+            let savepoint = input.savepoint();
+            input.next();
+            let tree = input.from_savepoint(savepoint);
+            return ValueResult::ok(Fragment::Tokens { tree, origin: TokensOrigin::Grouped });
+        }
         MetaVarKind::Path => {
             return fragment_parsed(expect_fragment(
                 db,
