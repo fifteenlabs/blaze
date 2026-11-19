@@ -783,6 +783,18 @@ fn match_meta_var<'t>(
     delim_span: DelimSpan,
 ) -> ExpandResult<Fragment<'t>> {
     let fragment = match kind {
+        // As the expander: a statement an earlier expansion transcribed is taken whole.
+        MetaVarKind::Stmt
+            if matches!(
+                input.peek(),
+                Some(tt::iter::TtElement::Subtree(sub, _)) if sub.delimiter.kind == tt::DelimiterKind::Invisible
+            ) =>
+        {
+            let savepoint = input.savepoint();
+            input.next();
+            let tree = input.from_savepoint(savepoint);
+            return ExpandResult::ok(Fragment::Tokens { tree, origin: TokensOrigin::Grouped });
+        }
         MetaVarKind::Path => {
             return expect_fragment(db, input, parser::PrefixEntryPoint::Path, delim_span)
                 .map(Fragment::Path);

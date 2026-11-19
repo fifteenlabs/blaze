@@ -420,8 +420,17 @@ fn expand_var(
                 Fragment::Tokens { tree, origin: TokensOrigin::Grouped } => {
                     let mut span = id;
                     marker(&mut span);
+                    let tree = tree.strip_invisible();
                     builder.open(tt::DelimiterKind::Invisible, span);
-                    builder.extend_with_tt_alone(tree.strip_invisible());
+                    builder.extend_with_tt_alone(tree);
+                    // As the expander: a `let` statement goes out with the `;` our parser wants.
+                    if crate::expander::transcriber::is_unterminated_let(tree) {
+                        builder.push(tt::Leaf::Punct(tt::Punct {
+                            span,
+                            char: ';',
+                            spacing: tt::Spacing::Alone,
+                        }));
+                    }
                     builder.close(span);
                 }
                 Fragment::Tokens { tree, origin: TokensOrigin::Raw | TokensOrigin::Ast } => {

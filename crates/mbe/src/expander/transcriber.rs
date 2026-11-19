@@ -456,10 +456,13 @@ impl Follower {
 }
 
 /// Whether `tree`, a statement, is a `let` statement with no `;` after it.
-fn is_unterminated_let(tree: tt::TokenTreesView<'_>) -> bool {
+pub(super) fn is_unterminated_let(tree: tt::TokenTreesView<'_>) -> bool {
     let mut it = tree.iter();
     matches!(it.next(), Some(tt::TtElement::Leaf(tt::Leaf::Ident(ident))) if ident.sym == sym::let_ && ident.is_raw.no())
-        && !matches!(it.last(), Some(tt::TtElement::Leaf(tt::Leaf::Punct(tt::Punct { char: ';', .. }))))
+        && !matches!(
+            it.last(),
+            Some(tt::TtElement::Leaf(tt::Leaf::Punct(tt::Punct { char: ';', .. })))
+        )
 }
 
 fn expand_var(
