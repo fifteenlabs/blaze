@@ -2491,6 +2491,33 @@ impl<'db, 'f, S: Sink<'db>, A: Allocator + Clone> ModCollector<'_, 'db, 'f, S, A
                     .filter(|&id| whole && sub_namespace_match(db, id, Some(MacroSubNs::Bang)))
                     .map(|it| it.definition(db))
             };
+            // `$crate::m!` or `crate::m!` in the crate root, of a `#[macro_export]` macro the root
+            // defined above it: the root's own scope has it already, and what such a path names
+            // there it names once the crate is collected (a second `#[macro_export]` of one name
+            // is an error). Expanded now, the `macro_rules!` its expansion defines are in the
+            // textual scope of what follows, as rustc has them: macro_rules_attribute's
+            // `attribute_alias!` defines `this_macro_is_private!` through
+            // `$crate::ඞ_with_dollar!`, and its `mod nested_derive` that follows names it.
+            if module_id == def_map.root
+                && def_map.block.is_none()
+                && let [name] = path.segments()
+                && match path.kind {
+                    PathKind::Crate => true,
+                    PathKind::DollarCrate(krate) => krate == def_map.krate,
+                    _ => false,
+                }
+                && let Some(id) = def_map
+                    .module(db, module_id)
+                    .scope(db)
+                    .get(name)
+                    .take_macros()
+                    .filter(|&id| {
+                        matches!(id, crate::MacroId::MacroRulesId(_))
+                            && sub_namespace_match(db, id, Some(MacroSubNs::Bang))
+                    })
+            {
+                return Some(id.definition(db));
+            }
             let Some(name) = path.as_ident() else { return of_another_crate(path) };
             // A name a `use` of this module imports from another crate (`use cfg_if::cfg_if;`)
             // is not in its scope until imports are resolved, after this call would be:

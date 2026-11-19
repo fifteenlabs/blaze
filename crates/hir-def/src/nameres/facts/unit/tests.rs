@@ -141,12 +141,13 @@ use a::X;
     });
 }
 
-/// The root's macro adds `g` to the root at round 1; `a` gains nothing and reads nothing.
+/// The root's macro adds `g` to the root at round 1; `a` gains nothing and reads nothing. The
+/// call is above the macro: one below it is expanded as it is collected, at round 0.
 const UNCHANGED_A: &str = r#"
 //- /lib.rs
+crate::m!();
 #[macro_export]
 macro_rules! m { () => { pub fn g() {} } }
-crate::m!();
 mod a { pub fn x() {} }
 "#;
 

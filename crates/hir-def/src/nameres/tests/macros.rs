@@ -2075,3 +2075,56 @@ include!({path:?});
     "#]]
     .assert_eq(&dump);
 }
+
+/// A `macro_rules!` that a `$crate::` (or `crate::`) call of this crate's own `#[macro_export]`
+/// macro defines in the crate root is in the textual scope of what follows, as rustc has it:
+/// macro_rules_attribute 0.2.2's `attribute_alias!` defines `this_macro_is_private!` through
+/// `$crate::ඞ_with_dollar!`, and its `mod nested_derive` below names it. The call was left to
+/// resolve with the module's names, after the child module had taken its textual scope.
+#[test]
+fn macro_rules_defined_by_a_dollar_crate_call_are_in_the_textual_scope_of_what_follows() {
+    check(
+        r#"
+//- /lib.rs crate:main
+#[macro_export]
+macro_rules! def {
+    ($name:ident) => { macro_rules! $name { () => { pub struct Made; } } };
+}
+macro_rules! alias {
+    ($name:ident) => { $crate::def! { $name } };
+}
+alias!(private);
+crate::def!(also_private);
+mod m {
+    private! {}
+}
+mod n {
+    also_private! {}
+}
+"#,
+        &expect![[r#"
+            crate
+            - def : macro!
+            - m : type
+            - n : type
+            - (legacy) alias : macro!
+            - (legacy) also_private : macro!
+            - (legacy) def : macro!
+            - (legacy) private : macro!
+
+            crate::m
+            - Made : type value
+            - (legacy) alias : macro!
+            - (legacy) also_private : macro!
+            - (legacy) def : macro!
+            - (legacy) private : macro!
+
+            crate::n
+            - Made : type value
+            - (legacy) alias : macro!
+            - (legacy) also_private : macro!
+            - (legacy) def : macro!
+            - (legacy) private : macro!
+        "#]],
+    );
+}
