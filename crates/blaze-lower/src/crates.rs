@@ -664,7 +664,15 @@ pub(crate) fn origin(package: &PackagePlan, unit: &Unit) -> CrateOrigin {
     }
     match is_path(package) {
         true => CrateOrigin::Local { repo: None, name: Some(Symbol::intern(&package.name)) },
-        false => CrateOrigin::Library { repo: None, name: Symbol::intern(&package.name) },
+        // The source is in the origin, and so in the crate's key: two packages of one name and
+        // version from two sources (fifteen's `gpui_macros 0.1.0` of zed and of its fork, both
+        // in its graph) are two crates, which keyed alike were refused as one crate twice.
+        // What cargo prints after the version (`(https://github.com/o/r?branch=b#rev)`, none
+        // for crates.io): a URL and a commit, nothing of the machine.
+        false => CrateOrigin::Library {
+            repo: package.source.clone(), // clone: the crate's origin owns it, once per crate
+            name: Symbol::intern(&package.name),
+        },
     }
 }
 

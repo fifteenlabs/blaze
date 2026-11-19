@@ -3388,3 +3388,28 @@ fn a_carried_surface_is_the_one_a_parse_gives() {
     };
     assert!(refused.contains("the surface a record carried of the crate"), "{refused}");
 }
+
+/// fifteen's graph has `gpui_macros 0.1.0` twice, from zed's repository and from the fork its
+/// `[patch]` sends the rest of gpui to: two packages of one name and version, apart only in
+/// their source. Their crates' origins, and so their keys, differ, where both were
+/// `Library { repo: None, .. }` and `blaze_items::key::check_crate_keys` refused the graph as
+/// one crate twice.
+#[test]
+fn packages_of_one_name_and_version_from_two_sources_are_two_origins() {
+    let zed = "git+https://github.com/zed-industries/zed#gpui_macros@0.1.0";
+    let fork = "git+https://github.com/fifteenlabs/gpui-fast?branch=fifteen#gpui_macros@0.1.0";
+    let of = |id: &str, source: &str| {
+        let package = package(id, "gpui_macros", "/s/sources/git/checkouts/x/Cargo.toml", Some(source), false);
+        let unit = unit(id, target("proc-macro", "gpui_macros", "/s/src/lib.rs", "2021"), Mode::Build, false, vec![]);
+        crates::origin(&package, &unit)
+    };
+    let a = of(zed, "(https://github.com/zed-industries/zed#fee12a7c)");
+    let b = of(fork, "(https://github.com/fifteenlabs/gpui-fast?branch=fifteen#4dd77dfe)");
+    assert_ne!(a, b);
+    let hash = |origin: &base_db::CrateOrigin| {
+        let mut hasher = blaze_ids::Hasher::new("test");
+        origin.hash_into(&mut hasher);
+        hasher.finish()
+    };
+    assert_ne!(hash(&a), hash(&b), "the crates' keys hash their origins apart");
+}
