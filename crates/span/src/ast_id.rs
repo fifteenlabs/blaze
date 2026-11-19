@@ -24,9 +24,9 @@
 //! numbered apart from the rest of the file, by a walk of that body alone, when the body is
 //! first asked about: a dependency's file is parsed as an outline whose bodies are parsed
 //! only when needed (#1294), and its map must not parse them. A body's ids are in a space of
-//! their own (the body bit of [`ErasedFileAstId`]): the hash bits name the body, by slots
-//! the outline gives each body from its owner's id, and the index is the node's number among
-//! the nodes of its kind in the body. So a body's ids depend on its owner's id and slots and
+//! their own (the body bit of [`ErasedFileAstId`]): the hash and index bits are a place in units
+//! the outline gives each body from its owner's id, plus the node's number among
+//! the nodes of its kind in the body. So a body's ids depend on its owner's id and units and
 //! on its own text only, and an outline's map and a full parse's map give the same ids.
 
 use std::{
@@ -39,7 +39,7 @@ use std::{
 };
 
 use blaze_hash::{FixedState, HashMap};
-use blaze_ids::{bits::BitArray, radix};
+use blaze_ids::{bits::BitSet, radix};
 use blaze_mem::{Frame, Tag, frame, scratch::Scratch};
 use std::alloc::Global;
 use syntax::{
@@ -178,6 +178,13 @@ const KIND_SHIFT: u32 = HASH_BITS + INDEX_BITS + BODY_BITS;
 const INDEX_MASK: u32 = (1 << INDEX_BITS) - 1;
 /// How many hash values there are to name bodies by.
 const SLOTS: u32 = 1 << HASH_BITS;
+/// A body's ids are numbered in the space of a hash value and an index, `SLOTS << INDEX_BITS`
+/// places, which bodies take in units of `1 << UNIT_BITS`: a short body takes one unit, not a
+/// hash value's 1024 places, so a file of more fns than hash values (a generated protobuf
+/// module's) still numbers them all.
+const UNIT_BITS: u32 = 6;
+/// How many units there are.
+const UNITS: u32 = SLOTS << (INDEX_BITS - UNIT_BITS);
 const _: () = assert!(ErasedFileAstIdKind::Root as u32 <= ((1 << KIND_BITS) - 1));
 const _: () = assert!(HASH_BITS + INDEX_BITS + BODY_BITS + KIND_BITS == u32::BITS);
 const _: () = assert!(KIND_SHIFT == 27);
@@ -740,7 +747,7 @@ impl AstIdMap {
             + size_of_val(&*self.by_id.slots)
             + size_of_val(&*bodies.starts)
             + size_of_val(&*bodies.rows)
-            + size_of_val(&*bodies.by_slot)
+            + size_of_val(&*bodies.by_unit)
             + size_of_val(&*bodies.ats)
             + size_of_val(&*bodies.ids)
             + bodies
@@ -844,7 +851,7 @@ struct Bodies {
     /// places, slots and texts, which make the same ids; not which were walked.
     rows: Box<[Row]>,
     /// Each one's first slot and number, sorted: what the body an id names is searched by.
-    by_slot: Box<[[u32; 2]]>,
+    by_unit: Box<[[u32; 2]]>,
     /// Each one's element in `tree`: a lazy node, walked through its part, or a fn's block.
     ats: Box<[u32]>,
     /// Each one's ids as [`BodyIds`] words, once walked.
@@ -853,12 +860,13 @@ struct Bodies {
     tree: Option<Arc<FlatTree>>,
 }
 
-/// A body's end, the first of the hash values its ids have, how many it has (`INDEX_MASK + 1`
-/// ids of each kind in each, [`take_slots`]), and its text's hash, low word first.
+/// A body's end, the first unit of the places its ids have and how many it has
+/// (`1 << UNIT_BITS` ids of each kind in each, [`take_units`]), and its text's hash, low word
+/// first.
 type Row = [u32; 5];
 const ROW_END: usize = 0;
-const ROW_FIRST_SLOT: usize = 1;
-const ROW_SLOTS: usize = 2;
+const ROW_FIRST_UNIT: usize = 1;
+const ROW_UNITS: usize = 2;
 const ROW_TEXT_HASH: usize = 3;
 
 /// One of [`Bodies`]' columns, allocated once at its exact length.
@@ -871,8 +879,8 @@ fn column<T>(rows: impl Iterator<Item = T>) -> Box<[T]> {
 #[derive(Clone, Copy)]
 struct Placed {
     range: TextRange,
-    first_slot: u32,
-    slots: u32,
+    first_unit: u32,
+    units: u32,
     text_hash: u64,
     at: u32,
 }
@@ -884,13 +892,13 @@ impl Bodies {
         PLACED_SCRATCH.with_borrow_mut(|scratch| {
             radix::sort_copy_by_key_in(placed, |it| u32::from(it.range.start()), scratch.take());
         });
-        let mut by_slot = column(placed.iter().zip(0u32..).map(|(it, body)| [it.first_slot, body]));
-        sort_pairs(&mut by_slot);
+        let mut by_unit = column(placed.iter().zip(0u32..).map(|(it, body)| [it.first_unit, body]));
+        sort_pairs(&mut by_unit);
         let row = |it: &Placed| -> Row {
             [
                 u32::from(it.range.end()),
-                it.first_slot,
-                it.slots,
+                it.first_unit,
+                it.units,
                 it.text_hash as u32,
                 (it.text_hash >> 32) as u32,
             ]
@@ -898,7 +906,7 @@ impl Bodies {
         Bodies {
             starts: column(placed.iter().map(|it| u32::from(it.range.start()))),
             rows: column(placed.iter().map(row)),
-            by_slot,
+            by_unit,
             ats: column(placed.iter().map(|it| it.at)),
             ids: column(placed.iter().map(|_| OnceLock::new())),
             // clone: one count of the tree per map with bodies, when the map is built
@@ -922,14 +930,14 @@ impl Bodies {
         (u32::from(range.end()) <= self.rows[body][ROW_END]).then_some(body)
     }
 
-    /// The body `id`, an id of a node in a body, is of: the one with its hash value among its
-    /// slots.
+    /// The body `id`, an id of a node in a body, is of: the one with its place among its
+    /// units.
     #[inline]
     fn of(&self, id: ErasedFileAstId) -> Option<usize> {
-        let slot = u32::from(id.hash_value());
-        let n = self.by_slot.partition_point(|it| it[0] <= slot);
-        let [first, body] = *self.by_slot[..n].last()?;
-        (slot < first + self.rows[body as usize][ROW_SLOTS]).then_some(body as usize)
+        let unit = place_of(id) >> UNIT_BITS;
+        let n = self.by_unit.partition_point(|it| it[0] <= unit);
+        let [first, body] = *self.by_unit[..n].last()?;
+        (unit < first + self.rows[body as usize][ROW_UNITS]).then_some(body as usize)
     }
 
     /// The ids of body `body`, walking it if no one asked about it before.
@@ -939,7 +947,7 @@ impl Bodies {
             let tree = self.tree.as_deref().expect("a map with bodies keeps their tree");
             let (tree, at) = expanded(tree, self.ats[body]);
             let row = &self.rows[body];
-            body_ids(tree, at, row[ROW_FIRST_SLOT], row[ROW_SLOTS])
+            body_ids(tree, at, row[ROW_FIRST_UNIT], row[ROW_UNITS])
         }))
     }
 
@@ -948,8 +956,8 @@ impl Bodies {
         let row = &self.rows[body];
         Placed {
             range,
-            first_slot: row[ROW_FIRST_SLOT],
-            slots: row[ROW_SLOTS],
+            first_unit: row[ROW_FIRST_UNIT],
+            units: row[ROW_UNITS],
             text_hash: u64::from(row[ROW_TEXT_HASH]) | (u64::from(row[ROW_TEXT_HASH + 1]) << 32),
             at,
         }
@@ -961,7 +969,7 @@ impl fmt::Debug for Bodies {
         f.debug_list()
             .entries((0..self.len()).map(|body| {
                 let row = &self.rows[body];
-                (self.range(body), row[ROW_FIRST_SLOT], row[ROW_SLOTS])
+                (self.range(body), row[ROW_FIRST_UNIT], row[ROW_UNITS])
             }))
             .finish()
     }
@@ -1193,10 +1201,16 @@ fn walk<P: Copy>(
     }
 }
 
-/// The ids of the body at `root` of `tree`, which has `slots` hash values from `first_slot`
-/// on, as [`BodyIds`] words: each node's is its number among the body's nodes of its kind, in
-/// the walk's order.
-fn body_ids(tree: &FlatTree, root: u32, first_slot: u32, slots: u32) -> Box<[u32]> {
+/// An in-body id's place: its hash value and index as one number, the hash value high.
+#[inline]
+fn place_of(id: ErasedFileAstId) -> u32 {
+    (u32::from(id.hash_value()) << INDEX_BITS) | id.index()
+}
+
+/// The ids of the body at `root` of `tree`, which has `units` units from `first_unit` on, as
+/// [`BodyIds`] words: each node's place is its body's first plus its number among the body's
+/// nodes of its kind, in the walk's order.
+fn body_ids(tree: &FlatTree, root: u32, first_unit: u32, units: u32) -> Box<[u32]> {
     frame::task(Tag::Parse, |frame| {
         let mut next = [0u32; ErasedFileAstIdKind::Root as usize + 1];
         let mut words: Vec<u32, &Frame> = Vec::new_in(frame);
@@ -1208,11 +1222,11 @@ fn body_ids(tree: &FlatTree, root: u32, first_slot: u32, slots: u32) -> Box<[u32
             };
             let n = next[kind as usize];
             next[kind as usize] += 1;
-            let slot = n >> INDEX_BITS;
             // Each node of a kind has a token of its own, so there are fewer than the body has
-            // bytes, which its slots were counted from.
-            assert!(slot < slots, "more {kind:?} nodes in a fn body than it has bytes");
-            let id = pack((first_slot + slot) as u16, n & INDEX_MASK, true, kind as u32);
+            // bytes, which its units were counted from.
+            assert!(n >> UNIT_BITS < units, "more {kind:?} nodes in a fn body than it has bytes");
+            let place = (first_unit << UNIT_BITS) + n;
+            let id = pack((place >> INDEX_BITS) as u16, place & INDEX_MASK, true, kind as u32);
             words.extend_from_slice(&entry(kind_of(tree, at), tree.range(at), ErasedFileAstId(id)));
             Some(())
         });
@@ -1230,41 +1244,63 @@ fn body_ids(tree: &FlatTree, root: u32, first_slot: u32, slots: u32) -> Box<[u32
     })
 }
 
-/// A bit per hash value a body may be named by: taken or not.
-type Slots = BitArray<{ (SLOTS / 64) as usize }, u32>;
+/// A bit per unit a body may take: taken or not.
+type Units = BitSet<u32>;
 
-/// The first of `slots` hash values in a row none of which is in `used`, looked for from
-/// `start` on, marked used.
-fn take_slots(used: &mut Slots, start: u16, slots: u32) -> u32 {
-    assert!(slots <= SLOTS, "a fn body too long to number its nodes ({slots} slots)");
-    let mut first = u32::from(start);
-    for _ in 0..2 * SLOTS {
-        if first + slots > SLOTS {
+thread_local! {
+    /// The units the bodies of the map being built on this thread took, cleared after each
+    /// map, and whether a map left it unfinished (a panic): allocated once a thread, at its
+    /// first map with bodies.
+    static USED_UNITS: RefCell<(Units, bool)> = RefCell::new((Units::new(0), false));
+}
+
+/// The first of `units` units in a row none of which is in `used`, looked for from `start` on,
+/// marked used.
+fn take_units(used: &mut Units, start: u32, units: u32) -> u32 {
+    assert!(units <= UNITS, "a fn body too long to number its nodes ({units} units)");
+    let mut first = start;
+    for _ in 0..2 * UNITS {
+        if first + units > UNITS {
             first = 0;
         }
-        match (first..first + slots).rfind(|&it| used.contains(it)) {
+        match used.last_in(first..first + units) {
             Some(it) => first = it + 1,
             None => {
-                used.insert_range(first..first + slots);
+                used.insert_range(first..first + units);
                 return first;
             }
         }
     }
-    panic!("the fn bodies of one file need more than {SLOTS} slots to number their nodes")
+    panic!("the fn bodies of one file need more than {UNITS} units to number their nodes")
 }
 
 /// `found`'s bodies of `tree`, each with the owner it was found in, given their slots in the
 /// order they were found.
 fn place_bodies(frame: &Frame, tree: &Arc<FlatTree>, found: &[(u32, ErasedFileAstId)]) -> Bodies {
-    let mut used = Slots::EMPTY;
     let source = tree.source();
     let mut placed: Vec<Placed, &Frame> = Vec::with_capacity_in(found.len(), frame);
-    placed.extend(found.iter().map(|&(at, owner)| {
-        let range = tree.range(at);
-        let slots = u32::from(range.len()) / (INDEX_MASK + 1) + 1;
-        let first_slot = take_slots(&mut used, u16_hash(FixedState.hash_one(owner)), slots);
-        Placed { range, first_slot, slots, text_hash: FixedState.hash_one(&source[range]), at }
-    }));
+    if !found.is_empty() {
+        USED_UNITS.with_borrow_mut(|(used, dirty)| {
+            if used.capacity() < UNITS as usize {
+                *used = Units::new(UNITS as usize);
+            } else if *dirty {
+                used.clear();
+            }
+            *dirty = true;
+            placed.extend(found.iter().map(|&(at, owner)| {
+                let range = tree.range(at);
+                let units = (u32::from(range.len()) >> UNIT_BITS) + 1;
+                let hash = u32::from(u16_hash(FixedState.hash_one(owner)));
+                let first_unit = take_units(used, hash << (INDEX_BITS - UNIT_BITS), units);
+                let text_hash = FixedState.hash_one(&source[range]);
+                Placed { range, first_unit, units, text_hash, at }
+            }));
+            for it in &placed {
+                used.remove_range(it.first_unit..it.first_unit + it.units);
+            }
+            *dirty = false;
+        });
+    }
     Bodies::new(tree, &mut placed)
 }
 
@@ -1903,6 +1939,33 @@ fn foo() {
         }
     }
 
+    /// More fns than hash values in one file (prost's `whatsapp.rs` of waproto, 12 MB of
+    /// generated messages) each still have a place for their bodies' ids, which find their
+    /// nodes and back, in the outline's map as in the full parse's.
+    #[test]
+    fn a_file_of_more_fns_than_hash_values_numbers_every_body() {
+        let fns = super::SLOTS as usize + 4096;
+        let mut text = String::with_capacity(fns * 32);
+        for n in 0..fns {
+            use std::fmt::Write;
+            _ = writeln!(text, "fn f{n}() {{ m!(); }}");
+        }
+        let text: Arc<str> = text.into();
+        let full_map = AstIdMap::from_view(full_of(&text).root());
+        let want = ids(&full_map);
+        let calls = want.iter().filter(|(ptr, _)| ptr.kind() == SyntaxKind::MACRO_CALL).count();
+        assert_eq!(calls, fns, "every body's call has an id");
+        let distinct: HashSet<_, Global> = want.iter().map(|&(_, id)| id).collect();
+        assert_eq!(distinct.len(), want.len(), "two nodes have one id");
+        let outline = outline_of(&text);
+        let map = AstIdMap::from_view(outline.root());
+        assert!(map == full_map, "the outline's map is not the full parse's");
+        for &(ptr, id) in want.iter().step_by(97) {
+            assert_eq!(map.try_get_erased(id), Some(ptr));
+            assert_eq!(map.try_erased_ast_id(ptr), Some(id));
+        }
+    }
+
     #[test]
     fn a_body_is_walked_when_asked_about() {
         let text: Arc<str> =
@@ -2189,8 +2252,8 @@ fn foo() {
                     std::hint::black_box(super::body_ids(
                         tree,
                         at,
-                        row[super::ROW_FIRST_SLOT],
-                        row[super::ROW_SLOTS],
+                        row[super::ROW_FIRST_UNIT],
+                        row[super::ROW_UNITS],
                     ));
                 };
                 walk();
