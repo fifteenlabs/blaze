@@ -442,6 +442,14 @@ fn write_tree(dir: &std::path::Path, files: &[SourceFile]) -> Result<(), String>
                 ));
             }
             Mode::Regular | Mode::Executable => {
+                // The directory is new, so a file already at `path` is an earlier entry under a
+                // name a case-insensitive file system (APFS, NTFS) holds as the same one:
+                // `README.md` and `Readme.md` in libcrux-intrinsics 0.0.8 and fast-cat 0.1.1.
+                // The later entry replaces it, as cargo's unpack of the `.crate` leaves it; the
+                // first was written read-only, so it is removed rather than written over.
+                if std::fs::symlink_metadata(&path).is_ok() {
+                    std::fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                }
                 std::fs::write(&path, &file.bytes)
                     .map_err(|e| format!("{}: {e}", path.display()))?;
                 let mut permissions = std::fs::metadata(&path)
