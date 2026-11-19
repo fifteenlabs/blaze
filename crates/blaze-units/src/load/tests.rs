@@ -1142,6 +1142,91 @@ fn two_packages_of_one_git_repository_ask_for_its_checkout_once() {
     assert!(r_lib.dependencies.iter().any(|it| it.index == r_sys_at));
 }
 
+/// #2186 in the shape of a workspace that sends crates to git forks (fifteen's): a
+/// `[patch."<git url>"]` sends two crates of one upstream repository to one fork, which the
+/// workspace also depends on directly, and a `[patch.crates-io]` sends a registry crate to
+/// another fork. The lock file pins three packages to two checkouts: the load asks for each
+/// checkout once, never once per package, and with both mounted it plans every package from
+/// them.
+#[test]
+fn patches_to_git_forks_ask_for_each_fork_checkout_once() {
+    let ui = "575ed6b8ceb79ffaf247ecf7e34333876b0d5be4";
+    let db = "e1c093202962361d0123456789abcdef01234567";
+    let ui_source = format!("git+https://github.com/f/ui?branch=fifteen#{ui}");
+    let db_source = format!("git+https://github.com/f/db?branch=fifteen#{db}");
+    let ident = |source: &str| blaze_resolve::SourceId::from_url(source).unwrap().git_ident();
+    let ui_at = format!("{SOURCES}/git/checkouts/{}/{ui}", ident(&ui_source));
+    let db_at = format!("{SOURCES}/git/checkouts/{}/{db}", ident(&db_source));
+    let ui_tree = format!("blake3:{}", "ab".repeat(32));
+    let db_tree = format!("blake3:{}", "cd".repeat(32));
+    let blaze_lock = format!(
+        "version = 1\n\n[git.\"https://github.com/f/db\"]\n{db} = \"{db_tree}\"\n\n\
+         [git.\"https://github.com/f/ui\"]\n{ui} = \"{ui_tree}\"\n"
+    );
+    let fetch = |name: &str, commit: &str, tree: &str, at: &str| Fetch {
+        what: format!("git repository `https://github.com/f/{name}`"),
+        url: format!("https://github.com/f/{name}"),
+        kind: FetchKind::Git { commit: commit.to_owned(), tree: tree.to_owned() },
+        at: at.to_owned(),
+    };
+    let manifest = format!(
+        "{A}\n[dependencies]\n\
+         ui = {{ git = \"https://github.com/u/ui\" }}\n\
+         ui-platform = {{ git = \"https://github.com/f/ui\", branch = \"fifteen\" }}\n\
+         db = \"2\"\n\n\
+         [patch.crates-io]\n\
+         db = {{ git = \"https://github.com/f/db\", branch = \"fifteen\" }}\n\n\
+         [patch.'https://github.com/u/ui']\n\
+         ui = {{ git = \"https://github.com/f/ui\", branch = \"fifteen\" }}\n\
+         ui-platform = {{ git = \"https://github.com/f/ui\", branch = \"fifteen\" }}\n"
+    );
+    let lock = format!(
+        "{HEADER}\n[[package]]\nname = \"a\"\nversion = \"0.1.0\"\ndependencies = [\n \"db\",\n \"ui\",\n \"ui-platform\",\n]\n\n\
+         [[package]]\nname = \"db\"\nversion = \"2.2.0\"\nsource = \"{db_source}\"\n\n\
+         [[package]]\nname = \"ui\"\nversion = \"0.2.2\"\nsource = \"{ui_source}\"\ndependencies = [\n \"ui-platform\",\n]\n\n\
+         [[package]]\nname = \"ui-platform\"\nversion = \"0.1.0\"\nsource = \"{ui_source}\"\n"
+    );
+    let fixture = Fixture::new();
+    let files = [
+        ("ws/Cargo.toml", manifest.as_str()),
+        ("ws/Cargo.lock", lock.as_str()),
+        ("ws/blaze.lock", blaze_lock.as_str()),
+        ("ws/src/lib.rs", ""),
+    ];
+    let Planned::Needs(mut needs) = fixture.plan(fixture.open(&ask(&files))) else {
+        panic!("the load needs both forks' checkouts first");
+    };
+    needs.sort_by(|a, b| a.url.cmp(&b.url));
+    assert_eq!(needs, vec![fetch("db", db, &db_tree, &db_at), fetch("ui", ui, &ui_tree, &ui_at)], "each checkout asked once");
+
+    let ui_root = "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*\"]\n\n\
+                   [workspace.dependencies]\nui-platform = { path = \"crates/ui-platform\" }\n";
+    let ui = "[package]\nname = \"ui\"\nversion = \"0.2.2\"\nedition = \"2021\"\n\n\
+              [dependencies]\nui-platform.workspace = true\n";
+    let ui_platform = "[package]\nname = \"ui-platform\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+    let db = "[package]\nname = \"db\"\nversion = \"2.2.0\"\nedition = \"2021\"\n";
+    let fetched = [
+        ("ws/Cargo.toml", manifest.as_str()),
+        ("ws/Cargo.lock", lock.as_str()),
+        ("ws/blaze.lock", blaze_lock.as_str()),
+        ("ws/src/lib.rs", ""),
+        ("ui/Cargo.toml", ui_root),
+        ("ui/crates/ui/Cargo.toml", ui),
+        ("ui/crates/ui/src/lib.rs", ""),
+        ("ui/crates/ui-platform/Cargo.toml", ui_platform),
+        ("ui/crates/ui-platform/src/lib.rs", ""),
+        ("db/Cargo.toml", db),
+        ("db/src/lib.rs", ""),
+    ];
+    let mounted = Ask { mounts: vec![mount(&ui_at, "ui"), mount(&db_at, "db")], ..ask(&fetched) };
+    let units = ready(fixture.plan(fixture.open(&mounted)));
+    assert_eq!(units.lock, None, "the lock file is up to date");
+    let (platform_at, _, _) = lib_of(&units, "ui-platform");
+    let (_, ui_lib, _) = lib_of(&units, "ui");
+    assert!(ui_lib.dependencies.iter().any(|it| it.index == platform_at));
+    lib_of(&units, "db");
+}
+
 /// What one step over the view's workspace saw: whether its lock file's bytes were lent from
 /// the database rather than copied, and whether it resolved.
 #[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq, Debug)]

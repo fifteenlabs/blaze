@@ -81,6 +81,9 @@ thread_local! {
     static LOSES_RUNS: Cell<bool> = const { Cell::new(false) };
     /// Whether every fetch fails, as each does in a blaze built without `net`.
     static FAILS_FETCHES: Cell<bool> = const { Cell::new(false) };
+    /// Whether the load names the package's place twice in one answer, as a load names one git
+    /// checkout for each of its packages the lock file pins (#2186).
+    static NEEDS_TWICE: Cell<bool> = const { Cell::new(false) };
     /// How many times a writer applied what was asked of it.
     static APPLIES: Cell<usize> = const { Cell::new(0) };
     /// How many of a writer's applies ran outside a write's task (`job::IN_WRITE_TASK`): on
@@ -463,6 +466,12 @@ impl Query for FakePlan {
             .filter(|fetch| !config.mounts.iter().any(|it| it.at == fetch.at))
             .collect();
         if !missing.is_empty() {
+            let mut missing = missing;
+            if NEEDS_TWICE.get()
+                && let Some(again) = missing.iter().find(|it| it.at == DEP).cloned()
+            {
+                missing.push(again);
+            }
             return Ok(Cbor(Planned::Needs(missing)));
         }
         let wave = manifest.strip_prefix("wave ").and_then(|it| it.trim().parse().ok());
@@ -2294,6 +2303,32 @@ fn a_build_nothing_can_move_fails_with_the_stall_naming_each_wait() {
         (2.0..10.0).contains(&quiet),
         "the stall is said within seconds of the build going still: {said}"
     );
+}
+
+/// #2186: a load that names one place twice in one answer (each package of a git repository
+/// the lock file pins, every one in the repository's one checkout, as the `[patch]`es of a
+/// workspace that sends several crates to one fork name it) is one fetch of it, and the build
+/// goes on. The daemon took the second name for the load asking again after the mount, and
+/// failed the build with "the load asked for ... again after it was fetched and mounted".
+#[test]
+fn a_place_the_load_names_twice_in_one_answer_is_fetched_once_and_the_build_goes_on() {
+    NEEDS_TWICE.set(true);
+    let mut sim = Sim::new(1, Faults::default());
+    checkout(&mut sim, "[package]\nname = \"app\"\n");
+    let steps = Arc::new(Fake::default());
+    let mut daemon = start(sim, &steps, 1);
+    let mut client = dial(&mut daemon);
+    let id = client
+        .send(&mut daemon, Request::Build { view: ViewRef::Head("/w".into()), targets: agent() });
+    let got = client.wait(&mut daemon, id);
+    NEEDS_TWICE.set(false);
+
+    assert_eq!(got.last(), Some(&Response::Done { ok: true }), "{got:#?}");
+    assert!(
+        !got.iter().any(|it| matches!(it, Response::Error(error) if error.what.contains("again after it was fetched"))),
+        "a place named twice in one answer is no loop: {got:#?}"
+    );
+    assert_eq!(steps.fetched.lock().get(DEP).copied(), Some(1), "the place is fetched once");
 }
 
 /// Lane seedmem's hang (2026-11-02): a blaze built without `net` fails every fetch (`NoNet`),

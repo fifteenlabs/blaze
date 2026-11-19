@@ -6896,7 +6896,12 @@ impl<S: Steps> Jobs<S> {
                     job.stage = Stage::Fetch(fetching);
                     return;
                 }
-                if !ok {
+                // A fetch whose task succeeded can still fail to mount (`Jobs::did`,
+                // `Value::Fetched`): that failure is in `fetch_failed`, which this batch emptied
+                // of its places when it began, so an entry now is this batch's. Taken as the
+                // fetch's failure; left out, the view was opened again without the mount and
+                // the load asked for the same place again, a loop said in place of the cause.
+                if !ok || self.fetch_failed.contains_key(&fetching.fetches[place].at) {
                     // Kept going: the batch's other fetches settle too, and the job ends once
                     // with every failure, not the first (lane earlyfail: a blaze without `net`
                     // said one missing package a run).
@@ -7074,7 +7079,28 @@ impl<S: Steps> Jobs<S> {
             Planned::Needs(fetches) => {
                 let Some(job) = self.jobs.get_mut(key_of(id)) else { return };
                 let mut wanted = Vec::with_capacity(fetches.len());
+                // The places this one answer asks for: a place it names twice (two packages of
+                // one git checkout, as a load before `Fetch::ask_once` named them) is one
+                // fetch, never a loop. Only a place an earlier answer of this view asked for,
+                // which was fetched and mounted since, is asked again.
+                let mut batch: Vec<Fetch> = Vec::with_capacity(fetches.len()); // alloc: once per batch of fetches
                 for fetch in fetches {
+                    match batch.iter().find(|it| it.at == fetch.at) {
+                        Some(asked) if *asked == fetch => continue,
+                        Some(asked) => {
+                            let error = ApiError::new(
+                                // alloc: an error, once
+                                format!(
+                                    "the load asked for two different fetches at {}: {} ({:?}) and {} ({:?})",
+                                    fetch.at, asked.what, asked.kind, fetch.what, fetch.kind
+                                ),
+                                Some(fetch.at.clone()), // clone: an error, once
+                            );
+                            self.end(w, id, false, Some(error));
+                            return;
+                        }
+                        None => batch.push(fetch.clone()), // clone: one fetch, once per batch
+                    }
                     // clone: each place asked, once per source
                     if !prep.asked.insert(fetch.at.clone()) {
                         let error = ApiError::new(
