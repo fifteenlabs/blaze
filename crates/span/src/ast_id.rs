@@ -1255,8 +1255,8 @@ thread_local! {
 }
 
 /// The first of `units` units in a row none of which is in `used`, looked for from `start` on,
-/// marked used.
-fn take_units(used: &mut Units, start: u32, units: u32) -> u32 {
+/// marked used; `None` when there is no such row.
+fn take_units(used: &mut Units, start: u32, units: u32) -> Option<u32> {
     assert!(units <= UNITS, "a fn body too long to number its nodes ({units} units)");
     let mut first = start;
     for _ in 0..2 * UNITS {
@@ -1267,11 +1267,11 @@ fn take_units(used: &mut Units, start: u32, units: u32) -> u32 {
             Some(it) => first = it + 1,
             None => {
                 used.insert_range(first..first + units);
-                return first;
+                return Some(first);
             }
         }
     }
-    panic!("the fn bodies of one file need more than {UNITS} units to number their nodes")
+    None
 }
 
 /// `found`'s bodies of `tree`, each with the owner it was found in, given their slots in the
@@ -1287,11 +1287,30 @@ fn place_bodies(frame: &Frame, tree: &Arc<FlatTree>, found: &[(u32, ErasedFileAs
                 used.clear();
             }
             *dirty = true;
-            placed.extend(found.iter().map(|&(at, owner)| {
+            // The longest first: placed after short ones spread over the units by their hashes,
+            // a long body finds no run free (stylo's `properties.rs`, whose 5596 bodies need 6%
+            // of the units, one of them 0.9%). Ties keep the walk's order.
+            let units_of = |at: u32| (u32::from(tree.range(at).len()) >> UNIT_BITS) + 1;
+            let mut order: Vec<(u32, u32), &Frame> = Vec::with_capacity_in(found.len(), frame);
+            order.extend(found.iter().zip(0u32..).map(|(&(at, _), n)| (u32::MAX - units_of(at), n)));
+            order.sort_unstable();
+            placed.extend(order.iter().map(|&(_, n)| {
+                let (at, owner) = found[n as usize];
                 let range = tree.range(at);
-                let units = (u32::from(range.len()) >> UNIT_BITS) + 1;
+                let units = units_of(at);
                 let hash = u32::from(u16_hash(FixedState.hash_one(owner)));
-                let first_unit = take_units(used, hash << (INDEX_BITS - UNIT_BITS), units);
+                let first_unit = take_units(used, hash << (INDEX_BITS - UNIT_BITS), units)
+                    .unwrap_or_else(|| {
+                        let total: u64 = found.iter().map(|&(at, _)| u64::from(units_of(at))).sum();
+                        panic!(
+                            "the {} fn bodies of a file of {} bytes need {total} units to number \
+                             their nodes, and no {units} in a row of the {UNITS} are free; it \
+                             begins {:?}",
+                            found.len(),
+                            source.len(),
+                            &source[..source.floor_char_boundary(200)],
+                        )
+                    });
                 let text_hash = FixedState.hash_one(&source[range]);
                 Placed { range, first_unit, units, text_hash, at }
             }));
@@ -1936,6 +1955,30 @@ fn foo() {
                 got == want.into_iter().collect::<HashMap<_, _, Global>>(),
                 "{path}: `ptrs` differ"
             );
+        }
+    }
+
+    /// A long body among many short ones has a run of units free (stylo's generated
+    /// `properties.rs`: 5596 bodies, one of them 570 KB), however the short ones' hashes
+    /// spread them.
+    #[test]
+    fn a_long_body_among_many_short_ones_is_placed() {
+        use std::fmt::Write;
+        let mut text = String::new();
+        for n in 0..6000 {
+            _ = writeln!(text, "fn f{n}() {{ m!(); }}");
+        }
+        text.push_str("fn long() {\n");
+        for n in 0..40_000 {
+            _ = writeln!(text, "    let x{n} = {n};");
+        }
+        text.push_str("    { fn inner() {} }\n}\n");
+        let text: Arc<str> = text.into();
+        let full_map = AstIdMap::from_view(full_of(&text).root());
+        let map = AstIdMap::from_view(outline_of(&text).root());
+        assert!(map == full_map, "the outline's map is not the full parse's");
+        for (ptr, id) in ids(&full_map) {
+            assert_eq!(map.try_get_erased(id), Some(ptr));
         }
     }
 
