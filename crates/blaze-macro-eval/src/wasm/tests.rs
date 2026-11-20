@@ -136,16 +136,24 @@ impl Workspace {
     fn new(name: &str) -> Workspace {
         let held = blaze_core::temp::TempDir::for_test(&format!("blaze-macro-eval-wasm-{name}-"));
         let top = held.path();
-        std::fs::create_dir_all(top.join("pkg/data")).unwrap();
-        std::fs::write(top.join("pkg/data/a.txt"), "hello, macro").unwrap();
+        // The workspace's root is `ws`; `secret.txt` is beside it, outside it.
+        std::fs::create_dir_all(top.join("ws/pkg/data")).unwrap();
+        std::fs::write(top.join("ws/pkg/data/a.txt"), "hello, macro").unwrap();
+        std::fs::write(top.join("ws/notes.txt"), "the workspace's").unwrap();
         std::fs::write(top.join("secret.txt"), "not yours").unwrap();
         let top = std::fs::canonicalize(top).unwrap();
         Workspace { top, _held: held }
     }
 
+    /// A path in the workspace, its root for `""`.
     fn path(&self, rel: &str) -> String {
         let top = self.top.to_str().unwrap();
-        if rel.is_empty() { top.to_owned() } else { format!("{top}/{rel}") }
+        if rel.is_empty() { format!("{top}/ws") } else { format!("{top}/ws/{rel}") }
+    }
+
+    /// A path beside the workspace.
+    fn outside(&self, rel: &str) -> String {
+        format!("{}/{rel}", self.top.to_str().unwrap())
     }
 
     /// The member's variables: its package and an `OUT_DIR` that is not there.
@@ -225,7 +233,7 @@ fn a_relative_path_a_module_reads_starts_in_the_calling_packages_directory() {
 
 /// For a workspace member, cargo runs rustc in the workspace's root, outside the member's
 /// package: a relative path into the package is read from there, entering the root is no read
-/// of it, and a file of the root outside the package stops the expansion naming it.
+/// of it, a file of the root is read, and one beside the root stops the expansion naming it.
 #[test]
 fn a_member_modules_relative_path_starts_at_the_workspaces_root_and_only_the_roots_are_read() {
     let ws = Workspace::new("member");
@@ -237,12 +245,20 @@ fn a_member_modules_relative_path_starts_at_the_workspaces_root_and_only_the_roo
     assert!(seen.contains(&(Seen::Read, ws.path("pkg/data/a.txt"))), "{seen:?}");
     assert!(!seen.iter().any(|it| it.1 == ws.path("")), "entering the root was noted: {seen:?}");
 
+    // The workspace's root itself is read, as cargo's build of the member can (fifteen's
+    // `RustEmbed` folder `../..`); beside it is not.
     let (library, _) =
-        Library::load_with(&modules(), &binary(&reading_relative("secret.txt")), None, WHAT)
+        Library::load_with(&modules(), &binary(&reading_relative("notes.txt")), None, WHAT)
+            .unwrap();
+    let (output, seen) = expand_in(&library, ws.env(), ws.path(""));
+    assert_eq!(output, Ok(()));
+    assert!(seen.contains(&(Seen::Read, ws.path("notes.txt"))), "{seen:?}");
+    let (library, _) =
+        Library::load_with(&modules(), &binary(&reading_relative("../secret.txt")), None, WHAT)
             .unwrap();
     let (output, _) = expand_in(&library, ws.env(), ws.path(""));
     let stop = output.unwrap_err();
-    assert!(stop.contains(&format!("(which is `{}`)", ws.path("secret.txt"))), "{stop}");
+    assert!(stop.contains(&format!("(which is `{}`)", ws.outside("secret.txt"))), "{stop}");
 }
 
 /// A module whose glue could not enter its working directory (status `UNENTERED` with
@@ -864,8 +880,13 @@ fn counting(item: &[u8; 32], heap: bool) -> String {
 
 /// A crate with `pub static mut COUNT: u32`, its static, and the static's item key.
 fn counter_crate() -> (Db, base_db::Crate, hir_def::StaticId, [u8; 32]) {
+    crate_with_static("pub static mut COUNT: u32 = 0;")
+}
+
+/// A crate of `source`, which declares one static, its static, and the static's item key.
+fn crate_with_static(source: &str) -> (Db, base_db::Crate, hir_def::StaticId, [u8; 32]) {
     use hir_def::{ModuleDefId, test_items};
-    let db = hir_expand::fixture::db("pub static mut COUNT: u32 = 0;").into_db();
+    let db = hir_expand::fixture::db(source).into_db();
     let krate = hir_expand::fixture::test_crate(&db);
     let id = blaze_memo::attach(&db, || {
         test_items::declarations(&db, krate)
@@ -949,6 +970,24 @@ fn a_static_left_holding_a_heap_address_is_said_to_hold_one() {
         library.expand(&db, &Env::default(), &[(0, given(&db, &input))], &[], "/", &mut spent).unwrap();
     assert!(ran.output.is_ok(), "{:?}", ran.output);
     assert_eq!(ran.statics, [(id, 5000u32.to_le_bytes().to_vec(), true)]);
+}
+
+/// A `thread_local!`'s storage is no state between calls: each expansion runs as on a thread
+/// of its own, so the storage left holding an address of the heap (proc-macro2's `SOURCE_MAP`
+/// with `span-locations`) is neither said to hold one nor carried, and the session never runs
+/// its earlier calls again for it.
+#[test]
+fn a_thread_locals_storage_is_not_state_a_call_leaves() {
+    let (db, krate, _, item) = crate_with_static("pub static mut __RUST_STD_INTERNAL_VAL: u32 = 0;");
+    let (mut library, _) =
+        Library::load_with(&modules(), &binary(&counting(&item, true)), None, WHAT).unwrap();
+    library.watch(&db, krate).unwrap();
+    let input = [a_plus()];
+    let mut spent = Spent::default();
+    let ran =
+        library.expand(&db, &Env::default(), &[(0, given(&db, &input))], &[], "/", &mut spent).unwrap();
+    assert!(ran.output.is_ok(), "{:?}", ran.output);
+    assert_eq!(ran.statics, [], "a thread-local's storage left nothing for the next call");
 }
 
 /// The calls of a run run in order in one instance, each from what the one before left on its

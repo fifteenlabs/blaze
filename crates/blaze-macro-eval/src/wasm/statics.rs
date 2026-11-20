@@ -8,10 +8,25 @@
 //! each instance. Nor is what no Rust static holds (wasi-libc's data, the heap): only what a
 //! static of the macro's own crates holds, or points to, is its state.
 //!
+//! Nor is a `thread_local!`'s storage ([`is_thread_local_storage`]): each expansion runs as on
+//! a thread of its own, as rust-analyzer's proc-macro server and rustc's cross-thread strategy
+//! run each, so a macro's thread-locals start each call as std's initialiser makes them and
+//! never make it keep state between calls. proc-macro2 with `span-locations` keeps its
+//! fallback parser's `SOURCE_MAP` in one and grows it on every `str::parse` of a `TokenStream`:
+//! carried, every crate whose graph enables the feature would run each derive's session's
+//! earlier calls again before every call.
+//!
 //! A module with no list, an entry of a crate the macro crate does not reach, or one that names
 //! no static of it, is refused at load: none is run as if it kept no state.
 
 use std::ops::Range;
+
+/// Whether the static at `path` is the storage std's `thread_local!` declares for one
+/// thread-local on a target without threads (wasm32-wasip1): `__RUST_STD_INTERNAL_VAL`, in the
+/// block the macro's expansion makes.
+pub(crate) fn is_thread_local_storage(path: &str) -> bool {
+    path.rsplit("::").next() == Some("__RUST_STD_INTERNAL_VAL")
+}
 
 use base_db::{Crate, Db};
 use blaze_format::leb;
@@ -217,11 +232,15 @@ impl Statics {
                     ));
                 }
             };
+            let path = blaze_items::key::path(db, ItemId::Static(id));
+            if is_thread_local_storage(&path) {
+                continue;
+            }
             let start = statics.records.len();
             statics.records.extend_from_slice(&list.records[records.clone()]);
             statics.watched.push(Watched {
                 id,
-                path: blaze_items::key::path(db, ItemId::Static(id)).into_boxed_str(),
+                path: path.into_boxed_str(),
                 records: start..statics.records.len(),
             });
         }
