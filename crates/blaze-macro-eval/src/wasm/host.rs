@@ -40,7 +40,7 @@ use crate::{
 pub(crate) const FUEL: u64 = 1 << 37;
 
 /// The most elements a module's tables may hold.
-const TABLE_MAX: usize = 1 << 20;
+pub(crate) const TABLE_MAX: usize = 1 << 20;
 
 /// What a call's shims answer from and write to.
 pub(crate) struct Cx<'a> {

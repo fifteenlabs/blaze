@@ -715,7 +715,7 @@ cranelift-reader = "=0.137.1"
 # model, async, GC, WASI crates or pooling allocator: blaze answers the module's imports itself.
 # No `parallel-compilation`: it compiles on rayon's pool, and a second pool beside blaze's
 # deadlocked the self-build (blaze_graph::par is the one pool). `vendor/wasmtime` by the patch above.
-wasmtime = { version = "=50.0.1", default-features = false, features = ["cranelift", "runtime", "std"] }
+wasmtime = { version = "=50.0.1", default-features = false, features = ["cranelift", "runtime", "std", "pooling-allocator"] }
 # `vendor/llvm-sys` by the patch above.
 llvm-sys = "231"
 # The stackful fibers blaze-graph's scheduler parks a waiting job on (docs/v2/plan/design/fibers.md, Phase 2).

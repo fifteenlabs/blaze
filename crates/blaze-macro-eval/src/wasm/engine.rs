@@ -10,7 +10,10 @@
 use std::hash::{Hash as _, Hasher as _};
 
 use blaze_ids::ContentId;
-use wasmtime::{Config, Engine, OperatorCost, OptLevel, WasmBacktraceDetails};
+use wasmtime::{
+    Config, Engine, InstanceAllocationStrategy, OperatorCost, OptLevel, PoolingAllocationConfig,
+    WasmBacktraceDetails,
+};
 
 /// The deepest a module's stack may grow, of a fiber's 16 MiB (`blaze_graph::sched::Config`):
 /// a trap past it, not an overflow of the fiber's.
@@ -47,7 +50,12 @@ fn make() -> Result<Engines, String> {
         // when nothing runs async, as here: the fiber's whole stack, which the module's never
         // reaches.
         .async_stack_size(blaze_graph::sched::FIBER_STACK)
-        .wasm_backtrace_details(WasmBacktraceDetails::Disable);
+        .wasm_backtrace_details(WasmBacktraceDetails::Disable)
+        // A memory never grows past what an expansion may have (`run::MEMORY`), so that is
+        // all it reserves, and it never moves.
+        .memory_reservation(crate::run::MEMORY)
+        .memory_reservation_for_growth(0)
+        .allocation_strategy(InstanceAllocationStrategy::Pooling(pool()));
     // alloc: error path
     let engine =
         Engine::new(&config).map_err(|e| format!("Wasmtime could not make its engine: {e:#}"))?;
@@ -58,6 +66,44 @@ fn make() -> Result<Engines, String> {
     let code = ContentId::of("blaze v2 wasm proc macro machine code 1", &bytes.0);
     Ok(Engines { engine, code })
 }
+
+/// The bytes of a slot's memory kept resident and zeroed in place when its instance ends, not
+/// handed back to the kernel: what a derive's expansion touches, so most resets make no system
+/// call.
+const KEEP_RESIDENT: usize = 16 << 20;
+
+/// The engine's instances: a pool of slots made once with the engine, one per expansion
+/// thread the process may have alive ([`super::thread::ceiling`]), each a memory of at most
+/// what an expansion may have (`run::MEMORY`) and a table of at most [`super::host::TABLE_MAX`]
+/// elements. An instance takes a slot and gives it back as it ends. Each expansion runs in a
+/// fresh instance, and on Wasmtime's on-demand allocator each made its memory's reservation
+/// with `mmap` and dropped it with `munmap`: in a daemon of tens of GB those took as long as
+/// the macro's own run (`macro instantiate` 376 s against `macro wasm run` 369 s over a cold
+/// build of fifteen), every thread contending on the process's one map of its memory. A slot
+/// is reserved once, and its pages are zeroed for the next instance; only the slots of the
+/// last [`super::thread::cap`] threads keep theirs resident.
+fn pool() -> PoolingAllocationConfig {
+    let slots = u32::try_from(super::thread::ceiling()).unwrap_or(u32::MAX);
+    let warm = u32::try_from(super::thread::cap()).unwrap_or(u32::MAX);
+    let mut pool = PoolingAllocationConfig::new();
+    pool.total_core_instances(slots)
+        .total_memories(slots)
+        .total_tables(slots)
+        .total_component_instances(0)
+        .max_memories_per_module(1)
+        .max_tables_per_module(1)
+        .max_memory_size(crate::run::MEMORY as usize)
+        .table_elements(super::host::TABLE_MAX)
+        .max_core_instance_size(MAX_INSTANCE_SIZE)
+        .linear_memory_keep_resident(KEEP_RESIDENT)
+        .max_unused_warm_slots(warm);
+    pool
+}
+
+/// The most an instance's own state (its `VMContext`: functions, globals, tables' and memory's
+/// definitions) may take in a slot: a proc macro's module with syn and std in it has some
+/// thousands of functions.
+const MAX_INSTANCE_SIZE: usize = 4 << 20;
 
 /// What each operator costs of an expansion's fuel: Wasmtime's table (one an operator, none
 /// for those that make no code), with locals and constants free as well. blaze's lowering of
