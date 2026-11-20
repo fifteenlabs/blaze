@@ -2726,8 +2726,8 @@ const SHIPPED_NATIVE: &str = "blaze v2 link shipped native input 1";
 /// [`link`]'s change of `linked` to what `generated` built, with the crates' `global_asm!`
 /// objects `assembled` and the native inputs `located`, laid out by `heat` where the image is
 /// laid out whole, and what was done to the image ([`Laid`]).
-/// Its columns are written only once the image has taken the change, so after an error they
-/// still say what the image holds.
+/// Its columns are written once it is known whether the image took the change ([`settle`]),
+/// so after an error they still say what the image holds.
 #[expect(clippy::too_many_arguments, reason = "the link's inputs, each its own")]
 fn relink(
     job: &Job,
@@ -3023,6 +3023,7 @@ fn relink(
         ranges = tracing::field::Empty,
     )
     .entered();
+    let before = linked.image.generation();
     let made = linked
         .image
         .stage(change)
@@ -3071,18 +3072,16 @@ fn relink(
             }
         });
     drop(patching);
+    let took = linked.image.generation() != before;
+    let columns = Columns { natives: new_natives, names: kept_names, slotted, assumed };
     let (filed, laid, told) = match made {
         Ok(made) => made,
         Err(cause) => {
-            untaken(linked, kept_names, gone_names, undo);
+            settle(linked, took, columns, gone_names, undo, None);
             return Err(cause);
         }
     };
-    linked.natives = new_natives;
-    linked.names = kept_names;
-    linked.slotted = slotted;
-    linked.assumed = assumed;
-    linked.given = Some(given);
+    settle(linked, took, columns, gone_names, undo, Some(given));
     let table = {
         let _span = tracing::info_span!(target: "blaze", "link tables", unit = %path).entered();
         tests_table(test, path, generated, linked)?
@@ -3234,6 +3233,47 @@ fn lists<'a>(
         added.iter().map(|key| functions.need(key).map(|it| &**it)).collect::<Result<_, _>>()?,
         new_statics.iter().map(|id| statics.need(id)).collect::<Result<_, _>>()?,
     ))
+}
+
+/// What a link made of [`Linked`]'s columns besides its rows (which [`kept::Rows::apply`]
+/// wrote before the stage, and `undo` takes back), to write once it is known whether the
+/// image took the change.
+struct Columns {
+    natives: Vec<ContentId>,
+    names: Vec<String>,
+    slotted: Vec<(ContentId, InstanceKey)>,
+    assumed: Vec<(ItemKey, Assumed)>,
+}
+
+/// Writes `linked`'s columns after a link: what the image holds. An image that `took` the
+/// change (its generation moved) holds the new columns and rows whether or not a step after
+/// it failed: a dev executable's commit takes the change before steps that can still fail
+/// (laying out its code memory, `inproc::load`). Taken back, the next link's change was a
+/// diff against an image that was no longer there: functions the failed link added were in
+/// no row, so they were never removed, and a callee they still called was removed under
+/// them, which the stage refused as `... is removed with nothing put in its slot, and ...
+/// still calls it` (`Stage::dangling`), hiding the failure that left them so. An image that
+/// did not take it is put back as it was ([`untaken`]), with every name it may still hold
+/// (`gone`). `given` is what the link was given when it succeeded; a failed link is made
+/// again, never taken as unchanged.
+fn settle(
+    linked: &mut Linked,
+    took: bool,
+    columns: Columns,
+    gone: Vec<String>,
+    undo: kept::Undo,
+    given: Option<ContentId>,
+) {
+    let Columns { natives, names, slotted, assumed } = columns;
+    if took || given.is_some() {
+        linked.natives = natives;
+        linked.names = names;
+        linked.slotted = slotted;
+        linked.assumed = assumed;
+    } else {
+        untaken(linked, names, gone, undo);
+    }
+    linked.given = given;
 }
 
 /// A test binary's table, by which its tests are selected and which only its link numbers;

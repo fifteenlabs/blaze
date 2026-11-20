@@ -10,9 +10,9 @@ use blaze_ids::ContentId;
 use blaze_items::ItemKey;
 
 use super::{
-    Full, KeptImage, Laid, LinkCause, Linked, Linking, Mounted, OutputFields, PgoFlag, StaticRow,
-    codegen_backend, full_link_note, function_rows, kept_image, linking, pgo, read_profile,
-    sanitize, static_rows,
+    Columns, Full, KeptImage, Laid, LinkCause, Linked, Linking, Mounted, OutputFields, PgoFlag,
+    StaticRow, codegen_backend, full_link_note, function_rows, kept_image, linking, pgo,
+    read_profile, sanitize, settle, static_rows,
 };
 use blaze_codegen::InstanceKey;
 
@@ -535,4 +535,47 @@ fn a_link_out_of_room_names_the_image_and_whose_limit_it_is() {
     assert!(no_room.contains("Patch needs 70000000 bytes and has room for 67108864"), "{no_room}");
     assert!(no_room.contains("the limit is the output's"), "{no_room}");
     assert!(!failed(None).contains("the limit is the output's"));
+}
+
+/// The columns a link computed besides its rows, for [`settle`].
+fn columns() -> Columns {
+    Columns {
+        natives: Vec::new(),
+        names: vec!["kept".to_owned()],
+        slotted: Vec::new(),
+        assumed: Vec::new(),
+    }
+}
+
+/// A link whose image took its change and then failed (a dev executable's commit, then its
+/// code memory's layout) leaves the rows and columns saying what the image holds: the next
+/// link's change is a diff against them. Taken back to the link before, a function the failed
+/// link added was in no row, never removed, and still called a callee the next link removed,
+/// which the stage refused as "removed with nothing put in its slot" in place of the failure.
+/// And a failed link is never taken as given the same as the one before.
+#[test]
+fn a_link_that_failed_after_its_image_took_the_change_leaves_the_columns_of_the_image() {
+    let output = shared(&["f"]);
+    let added = InstanceKey(ContentId([10; 32]));
+    let mut linked = kept("/out/libm.so", &output).kept;
+    linked.given = Some(ContentId([1; 32]));
+    let undo = linked.rows.put_function(added, Some(ContentId([10; 32])));
+    settle(&mut linked, true, columns(), vec!["gone".to_owned()], undo, None);
+    assert_eq!(linked.rows.functions.len(), 2, "the image holds the function the failed link added");
+    assert_eq!(linked.names, ["kept"]);
+    assert_eq!(linked.given, None);
+
+    // An image that never took it has its rows back, and every name it may still hold.
+    let mut linked = kept("/out/libm.so", &output).kept;
+    let undo = linked.rows.put_function(added, Some(ContentId([10; 32])));
+    settle(&mut linked, false, columns(), vec!["gone".to_owned()], undo, None);
+    assert_eq!(linked.rows.functions.len(), 1);
+    assert_eq!(linked.names, ["gone", "kept"]);
+
+    // A link that succeeded keeps them and writes what it was given.
+    let mut linked = kept("/out/libm.so", &output).kept;
+    let undo = linked.rows.put_function(added, Some(ContentId([10; 32])));
+    settle(&mut linked, true, columns(), Vec::new(), undo, Some(ContentId([2; 32])));
+    assert_eq!(linked.rows.functions.len(), 2);
+    assert_eq!(linked.given, Some(ContentId([2; 32])));
 }
