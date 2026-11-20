@@ -1025,7 +1025,8 @@ pub(crate) fn find_matching_impl<'db>(
 ///
 /// Named is by the identifiers of `krate`'s files and of what the macros of other crates
 /// expand to among its items, which is more than rustc resolves (a local of the same name
-/// does) and less where such a macro in a body alone names the dependency.
+/// does) and less where such a macro in a function's body alone names the dependency (one
+/// among the items of a constant's body does name it).
 #[blaze_memo::tracked(returns(copy), mem_tag = Infer)]
 pub fn loaded_crates<'db>(db: &'db Db, krate: Crate) -> &'db [Crate] {
     let _p = tracing::info_span!(target: "blaze", "loaded_crates").entered();
@@ -1116,6 +1117,35 @@ pub fn loaded_crates<'db>(db: &'db Db, krate: Crate) -> &'db [Crate] {
                     continue;
                 }
                 named_in(&mut unnamed, call.parse_macro_expansion(db).value.0.root());
+            }
+        }
+        // And what such a macro writes among the items of a constant's body: the `const _: ()
+        // = { use data::*; impl_marker_v1!(Baked); };` a crate fills its data provider with
+        // (icu_collator's `FALLBACKER` names icu_locale_fallback in icu_collator_data's macros
+        // alone, and the impls of that crate are what normalize its markers' data types). The
+        // impl tables look into every constant's body anyway ([`impl_holders`]).
+        'consts: for (_, module) in def_map.modules(db) {
+            for konst in module.scope(db).consts() {
+                if unnamed.is_empty() {
+                    break 'consts;
+                }
+                for (_, block_def_map) in Body::of(db, konst.into()).blocks(db) {
+                    for (_, block_module) in block_def_map.modules(db) {
+                        for call in block_module.scope(db).all_macro_calls() {
+                            let def = call.loc(db).def;
+                            if def.krate == krate
+                                || !matches!(
+                                    def.kind,
+                                    hir_expand::MacroDefKind::ProcMacro(..)
+                                        | hir_expand::MacroDefKind::Declarative(..)
+                                )
+                            {
+                                continue;
+                            }
+                            named_in(&mut unnamed, call.parse_macro_expansion(db).value.0.root());
+                        }
+                    }
+                }
             }
         }
         let mut loaded = crate::frame_set(frame);
