@@ -176,6 +176,9 @@ pub(crate) struct Library {
     pre: InstancePre<Host>,
     list: List,
     statics: Arc<Statics>,
+    /// Where the daemon keeps the packages it fetches, which a call of a package fetched from
+    /// git may read its checkout in ([`Os::with_sources`]); none where nothing is fetched.
+    sources: Option<Box<str>>,
 }
 
 impl fmt::Debug for Library {
@@ -226,7 +229,7 @@ impl Library {
         let list = List::parse(bytes).map_err(LoadError::Statics)?;
         // alloc: once a module loaded
         let statics = Arc::new(Statics::unresolved(&list));
-        Ok((Library { id, pre, list, statics }, loaded.put))
+        Ok((Library { id, pre, list, statics, sources: None }, loaded.put))
     }
 
     /// Finds each static its list names among the crates `krate`, the proc-macro crate it was
@@ -237,6 +240,12 @@ impl Library {
         self.statics =
             Arc::new(Statics::resolve(db, krate, &self.list).map_err(LoadError::Statics)?);
         Ok(())
+    }
+
+    /// Where the daemon keeps the packages it fetches ([`Library::sources`]).
+    pub(crate) fn fetched_into(&mut self, sources: Option<&std::path::Path>) {
+        // alloc: once a module loaded
+        self.sources = sources.map(|it| it.to_string_lossy().into());
     }
 
     /// The module's id, which the keys of its expansions say.
@@ -350,9 +359,12 @@ impl Library {
         let env = env.clone();
         // alloc: the call's directory, given to the expansion's thread once per run
         let cwd = cwd.to_owned();
+        // clone: where fetched packages are, given to the expansion's thread once per run
+        let sources = self.sources.clone();
         let (ran, used, watch) =
             thread::run(db, move |link: &thread::Link<(Result<Ran, Stop>, host::Used, Watch)>| {
-                let mut cx = Cx::new(link, server, Os::wasm_in(&env, &cwd));
+                let os = Os::wasm_in(&env, &cwd).with_sources(sources.as_deref());
+                let mut cx = Cx::new(link, server, os);
                 let (output, used) = host::expand(&pre, &mut cx, &mut runs, &mut watch);
                 let Cx { server, os, .. } = cx;
                 let ran = output.map(|output| Ran {

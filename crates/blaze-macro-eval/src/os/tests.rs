@@ -162,6 +162,8 @@ fn a_file_in_the_package_is_read_whole_and_noted() {
 /// A workspace member's macro runs where cargo runs rustc for it, the workspace's root,
 /// outside its package: a relative path starts there, a look at `.` says it is a directory and
 /// is noted as nothing, and what is in it outside the package is still refused.
+/// A workspace member's call runs in the workspace's root: a relative path starts there, and
+/// the root is read as cargo's build of the member can read it; nothing beside it is.
 #[test]
 fn a_relative_path_starts_at_the_calls_directory_and_only_the_roots_are_read() {
     let scratch = Scratch::new("cwd");
@@ -200,15 +202,18 @@ fn a_relative_path_starts_at_the_calls_directory_and_only_the_roots_are_read() {
         run.call(Call::Getcwd, &[&0u64.to_le_bytes(), &0u64.to_le_bytes()], 8).unwrap() as u64;
     assert_eq!(run.g.read_c_str(cwd, 4096).unwrap(), top.as_bytes());
 
-    assert_eq!(
-        run.open("secret.txt", 0).unwrap(),
-        -1,
-        "a file of the workspace's root outside the package"
-    );
-    assert_eq!(run.g.errno, run.errno(Errno::Acces));
+    // The workspace's root is read, as cargo's build of a member can; beside it is not.
+    assert!(run.open("secret.txt", 0).unwrap() > 0, "a file of the workspace's root is read");
     let listed = run.call(Call::Opendir, &[&dot.to_le_bytes()], 8).unwrap();
-    assert_eq!(listed, 0, "the working directory outside the package is not listed");
-    assert_eq!(run.os.refused().collect::<Vec<_>>(), [scratch.secret.as_str(), top.as_str()]);
+    assert_ne!(listed, 0, "the workspace's root is listed");
+    let beside = format!("{top}.beside");
+    fs::write(&beside, "not the workspace's").unwrap();
+    let name = beside.rsplit('/').next().unwrap().to_owned();
+    let opened = run.open(&format!("../{name}"), 0).unwrap();
+    let _ = fs::remove_file(&beside);
+    assert_eq!(opened, -1, "a file beside the workspace's root");
+    assert_eq!(run.g.errno, run.errno(Errno::Acces));
+    assert_eq!(run.os.refused().collect::<Vec<_>>(), [beside.as_str()]);
 }
 
 #[test]
@@ -963,4 +968,65 @@ fn assert_errnos(t: Target) {
     for (errno, code) in pairs {
         assert_eq!(t.errno(errno), code, "{errno:?}");
     }
+}
+
+/// A crate of a package the daemon fetched from git may read the checkout of the commit it is
+/// in, as cargo's build of it can: gpui-component's `icon_named!` lists the icons in
+/// `crates/ui/../assets` of its repository. A package not fetched from git reads its own
+/// directory alone, and nothing beside the checkout is read.
+#[test]
+fn a_package_fetched_from_git_reads_its_checkout() {
+    let scratch = Scratch::new("checkout");
+    let sources = scratch.top.join("sources");
+    let checkout = sources.join("git/checkouts/repo-1234/abcdef");
+    fs::create_dir_all(checkout.join("crates/ui/src")).unwrap();
+    fs::create_dir_all(checkout.join("assets/icons")).unwrap();
+    fs::write(checkout.join("assets/icons/a.svg"), "<svg/>").unwrap();
+    fs::write(sources.join("git/checkouts/repo-1234/other.txt"), "not this commit").unwrap();
+    let package = checkout.join("crates/ui").to_str().unwrap().to_owned();
+    let mut env = Env::default();
+    env.set(MANIFEST_DIR, package.clone());
+    env.set(OUT_DIR, scratch.out.clone());
+    let sources = sources.to_str().unwrap().to_owned();
+    let Some(t) = Target::host() else { return };
+    let mut run = Run {
+        os: Os::in_dir(&env, &package).with_sources(Some(&sources)),
+        g: Buffer { base: 0x1000, bytes: vec![0; 64], errno: None },
+        t,
+    };
+    assert_eq!(run.open("../../assets/icons/a.svg", 0).unwrap(), 3, "the checkout is read");
+    assert_eq!(run.open("../../../other.txt", 0).unwrap(), -1, "beside the checkout is not");
+    assert_eq!(run.g.errno, run.errno(Errno::Acces));
+
+    // Without the daemon's sources, the package's own directory alone.
+    let Some(t) = Target::host() else { return };
+    let mut run = Run {
+        os: Os::in_dir(&env, &package),
+        g: Buffer { base: 0x1000, bytes: vec![0; 64], errno: None },
+        t,
+    };
+    assert_eq!(run.open("../../assets/icons/a.svg", 0).unwrap(), -1);
+}
+
+/// A member of a workspace is called in the workspace's root, and may read it, as its build by
+/// cargo can: fifteen's `assets` crate embeds `#[folder = "../.."]` with `RustEmbed`. A call
+/// in the package's own directory reads that alone.
+#[test]
+fn a_workspace_members_call_reads_its_workspace() {
+    let scratch = Scratch::new("workspace");
+    let ws = scratch.top.join("ws");
+    fs::create_dir_all(ws.join("crates/assets/src")).unwrap();
+    fs::create_dir_all(ws.join("icons")).unwrap();
+    fs::write(ws.join("icons/a.svg"), "<svg/>").unwrap();
+    let package = ws.join("crates/assets").to_str().unwrap().to_owned();
+    let ws = ws.to_str().unwrap().to_owned();
+    let mut env = Env::default();
+    env.set(MANIFEST_DIR, package.clone());
+    env.set(OUT_DIR, scratch.out.clone());
+    let Some(mut run) = Run::in_dir(&env, &ws) else { return };
+    assert_eq!(run.open(&format!("{package}/../../icons/a.svg"), 0).unwrap(), 3);
+    assert_eq!(run.open(&format!("{}/secret.txt", scratch.top.display()), 0).unwrap(), -1);
+
+    let Some(mut run) = Run::in_dir(&env, &package) else { return };
+    assert_eq!(run.open(&format!("{package}/../../icons/a.svg"), 0).unwrap(), -1);
 }

@@ -984,7 +984,10 @@ error naming the crate and the import. The bridge's requests reach blaze's own s
 `usize` in eight bytes from every client, as the pinned bridge encodes it (`MAX_USIZE_SIZE`,
 `src/wire.rs`). The WASI calls see blaze-macro-eval's machine and are traced
 (`src/wasm/wasi.rs`, `src/os.rs`): the macro opens and reads files and directories, but only
-below the calling crate's `CARGO_MANIFEST_DIR` and `OUT_DIR`; it writes nothing (a path opened
+below the calling crate's `CARGO_MANIFEST_DIR` and `OUT_DIR`, the workspace's root a member's
+call runs in (`RustEmbed`'s `#[folder = "../.."]`), and the git checkout of the commit a
+package fetched from git is in (gpui-component's `icon_named!` over `crates/ui/../assets`), each
+fixed by what keys the expansion; it writes nothing (a path opened
 to create, truncate, append or write stops the expansion naming it), sets no variable and makes
 no system call blaze has no shim for. The glue's `getenv` replaces wasi-libc's, which reads the
 whole environment on its first call, and asks the host one variable at a time (the bridge's

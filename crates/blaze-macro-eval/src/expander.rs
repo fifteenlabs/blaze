@@ -748,6 +748,7 @@ pub fn load_wasm(
         let mut library = wasm::Library::load(modules, &macros.keeps, module, &what)
             .map_err(|why| refused(format!("{what} {why}")))?; // alloc: error path
         library.watch(db, krate).map_err(|why| refused(format!("{what} {why}")))?; // alloc: error path
+        library.fetched_into(macros.sources.as_deref());
         Ok(Engine::Wasm(library))
     })
 }

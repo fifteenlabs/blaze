@@ -44,9 +44,11 @@ const ZEROS: [u8; DIRENT_MAX] = [0; DIRENT_MAX];
 pub(super) const MANIFEST_DIR: &str = "CARGO_MANIFEST_DIR";
 pub(super) const OUT_DIR: &str = "OUT_DIR";
 
-/// The directories a macro may read, each its real path.
+/// The directories a macro may read, each its real path: its crate's `CARGO_MANIFEST_DIR`,
+/// `OUT_DIR`, the git checkout the package was fetched in ([`git_checkout`]), and the
+/// workspace root a member package's call runs in ([`Os::cwd`] when it holds the package).
 pub(super) struct Roots {
-    dirs: [Option<String>; 2],
+    dirs: [Option<String>; 4],
     /// Each path the walk of a root's own spelling passed on its way to the root: its
     /// ancestors, and every link it followed.
     passed: Vec<String>,
@@ -69,6 +71,19 @@ impl Roots {
     fn holding(&self, path: &str) -> Option<&str> {
         self.dirs.iter().flatten().map(String::as_str).find(|root| under(path, root))
     }
+}
+
+/// The checkout of one commit of a git repository that `package` (a real path) is in, when it
+/// is under the real path `sources` the daemon fetches into: `<sources>/git/checkouts/<repo>/<rev>`.
+pub(super) fn git_checkout<'p>(sources: &str, package: &'p str) -> Option<&'p str> {
+    let checkouts = format!("{}/git/checkouts/", sources.trim_end_matches('/')); // alloc: once per expansion that reads a path
+    let rest = package.strip_prefix(checkouts.as_str())?;
+    let mut parts = rest.splitn(3, '/');
+    let (repo, rev) = (parts.next()?, parts.next()?);
+    if repo.is_empty() || rev.is_empty() {
+        return None;
+    }
+    Some(&package[..checkouts.len() + repo.len() + 1 + rev.len()])
 }
 
 /// Whether the absolute `path` names the real directory `dir` as it is spelt: `dir` with any
@@ -313,7 +328,7 @@ impl<'a> Os<'a> {
         }
         self.trace.note(Noted::Seen(Seen::Env), MANIFEST_DIR);
         self.trace.note(Noted::Seen(Seen::Env), OUT_DIR);
-        let mut dirs = [None, None];
+        let mut dirs = [None, None, None, None];
         // alloc: setup, once per expansion that reads a path
         let mut passed = Vec::new();
         for (dir, name) in dirs.iter_mut().zip([MANIFEST_DIR, OUT_DIR]) {
@@ -326,6 +341,29 @@ impl<'a> Os<'a> {
             if walk(value, true, None, &mut self.real, &mut self.rest, Some(&mut passed)).is_ok() {
                 // alloc: setup, once per expansion that reads a path
                 *dir = Some(self.real.clone());
+            }
+        }
+        // clone: setup, once per expansion that reads a path
+        if let (Some(sources), Some(package)) = (self.sources, dirs[0].clone()) {
+            // alloc: setup, once per expansion that reads a path of a fetched package
+            let (mut real, mut rest) = (String::new(), String::new());
+            if walk(sources, true, None, &mut real, &mut rest, None).is_ok() {
+                dirs[2] = git_checkout(&real, &package).map(str::to_owned);
+            }
+        }
+        // A member of a workspace is called in the workspace's root (cargo's `path_args`), as
+        // its build by cargo reads it: fifteen's `RustEmbed` folder `../..`. The call's
+        // directory keys the expansion. One that is the package's own directory adds nothing.
+        // clone: setup, once per expansion that reads a path
+        if let Some(package) = dirs[0].clone()
+            && self.cwd.starts_with('/')
+        {
+            let (mut real, mut rest) = (String::new(), String::new());
+            if walk(self.cwd, true, None, &mut real, &mut rest, None).is_ok()
+                && real != package
+                && under(&package, &real)
+            {
+                dirs[3] = Some(real);
             }
         }
         self.roots = Some(Roots { dirs, passed });
@@ -498,9 +536,20 @@ impl<'a> Os<'a> {
             false => format!(" (which is `{}`)", self.real),
         };
         // alloc: error path
+        let mut beside = String::new();
+        if let Some(dir) = self.roots.as_ref().and_then(|roots| roots.dirs[2].as_deref()) {
+            // alloc: error path
+            beside.push_str(&format!(", the git checkout its package is in (`{dir}`)"));
+        }
+        if let Some(dir) = self.roots.as_ref().and_then(|roots| roots.dirs[3].as_deref()) {
+            // alloc: error path
+            beside.push_str(&format!(", its workspace's root (`{dir}`)"));
+        }
+        let checkout = beside;
+        // alloc: error path
         Stop(format!(
             "reads `{path}`{real}, outside the directories a proc macro may read: its crate's \
-             {MANIFEST_DIR} (`{}`) and {OUT_DIR} (`{}`)",
+             {MANIFEST_DIR} (`{}`) and {OUT_DIR} (`{}`){checkout}",
             root(0),
             root(1)
         ))
