@@ -188,6 +188,43 @@ fn main() {}
     assert_reports(&stderr, &[]);
 }
 
+/// A lifetime the impl's method names only inside an associated type that normalizes to a
+/// type without it relates to none of the trait's, and is captured by the impl's `async fn`'s
+/// future all the same: rustc leaves it unconstrained (`'static`) and accepts the impl. Shaped
+/// as statig 0.4's `#[state_machine]` expands for a concrete machine (fifteen-e2e).
+#[test]
+fn an_impls_lifetime_named_only_in_a_normalized_away_projection_is_not_an_uncaptured_one() {
+    let source = "use core::future::Future;
+
+trait Machine {
+    type Event<'a>;
+}
+
+trait Handler<M: Machine> {
+    fn call(&mut self, event: &M::Event<'_>) -> impl Future<Output = u8>;
+}
+
+struct Concrete;
+
+impl Machine for Concrete {
+    type Event<'a> = u8;
+}
+
+struct State;
+
+impl Handler<Concrete> for State {
+    async fn call(&mut self, event: &<Concrete as Machine>::Event<'_>) -> u8 {
+        let _ = event;
+        0
+    }
+}
+
+fn main() {}
+";
+    let stderr = super::ui_core("rpitit-projection-lifetime.rs", "2021", "sized, future", source);
+    assert_reports(&stderr, &[]);
+}
+
 #[test]
 fn each_type_that_differs_in_a_methods_signature() {
     // tests/ui/traits/issue-35869.rs
