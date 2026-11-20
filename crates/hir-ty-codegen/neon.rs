@@ -556,10 +556,14 @@ fn neon(op: &str, types: &[Lanes]) -> Option<Lowered> {
             let op = &op["scalar.".len()..];
             instruction(&[], text!("{op} {}, {}", r.reg(0), a.reg(1)), [a], [r])
         }
-        // Shifted right by `#imm`, rounded, into lanes of half the width.
-        ("rshrn", &[r]) if r.is_int() && r.bytes() == 8 => {
+        // Shifted right by `#imm` into lanes of half the width: rounded (`r`), saturated
+        // (`q`), a signed lane to an unsigned one (`un`). `core::arch`'s `vqshrun_n_s32` and
+        // its kind call these.
+        ("rshrn" | "sqshrn" | "uqshrn" | "sqshrun" | "sqrshrn" | "uqrshrn" | "sqrshrun", &[r])
+            if r.is_int() && r.bytes() == 8 =>
+        {
             let a = r.with_bits(2 * r.bits);
-            let text = text!("rshrn {}, {}, #{{imm}}", r.reg(0), a.reg(1));
+            let text = text!("{op} {}, {}, #{{imm}}", r.reg(0), a.reg(1));
             taking(instruction(&[], text, [a], [r]), Immediate::of(1, 1..=r.bits))
         }
         ("raddhn" | "rsubhn", &[r]) if r.is_int() && r.bytes() == 8 => {
@@ -1326,6 +1330,9 @@ aarch64.neon.facgt.i32.f16: facgt h0, h1, h2 [\"neon\", \"fp16\"]
             ("aarch64.neon.vcvtfp2fxs.v8i16.v8f16", "fcvtzs v0.8h, v1.8h, #{imm}", 1, 1..=16),
             ("aarch64.neon.vsli.v1i64", "mov v0.16b, v1.16b; sli d0, d2, #{imm}", 2, 0..=63),
             ("aarch64.neon.rshrn.v8i8", "rshrn v0.8b, v1.8h, #{imm}", 1, 1..=8),
+            ("aarch64.neon.sqshrun.v4i16", "sqshrun v0.4h, v1.4s, #{imm}", 1, 1..=16),
+            ("aarch64.neon.uqshrn.v2i32", "uqshrn v0.2s, v1.2d, #{imm}", 1, 1..=32),
+            ("aarch64.neon.sqrshrn.v8i8", "sqrshrn v0.8b, v1.8h, #{imm}", 1, 1..=8),
             ("aarch64.neon.sqshlu.v4i32", "sqshlu v0.4s, v1.4s, #{imm}", 1, 0..=31),
             ("aarch64.crypto.xar", "xar v0.2d, v1.2d, v2.2d, #{imm}", 2, 0..=63),
             (
