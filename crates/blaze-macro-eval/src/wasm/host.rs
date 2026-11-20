@@ -33,8 +33,11 @@ use crate::{
 
 /// The fuel one expansion may spend, about one unit a wasm instruction that makes code (locals
 /// and constants are free, `engine::fuel_cost`): a derive of serde's size runs some hundreds of
-/// millions natively, so this is tens of times that.
-pub(crate) const FUEL: u64 = 1 << 34;
+/// millions natively, so this is hundreds of times that. A proc-macro crate's module is built
+/// unoptimised, as cargo builds a proc macro in a dev build: gpui's `derive_inspector_reflection`
+/// over its `Styled` trait (hundreds of methods it writes one each for) spends more than 2^34
+/// there, and ends.
+pub(crate) const FUEL: u64 = 1 << 37;
 
 /// The most elements a module's tables may hold.
 const TABLE_MAX: usize = 1 << 20;
