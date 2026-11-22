@@ -333,8 +333,16 @@ fn plan<'db>(
     // The targets this `dyn` type can be: its projection bounds (`Item = u32`) are not part of
     // the vtable's key, so a type whose `Item` differs is not one of this call's. One the
     // solver can't decide keeps the call: dropping a type the object may be would be wrong.
+    // A type naming a crate the body's crate does not load is not asked about here: the
+    // solver would look its impls up among the body's crate's, keyed by both crates, which
+    // need not know each other (a closure of one crate behind a `dyn Fn` of another, joined
+    // by a third). It stays a target, one [`sees`] refuses, so the `dyn` call takes it.
     let mut targets: Vec<(usize, &Target)> = Vec::with_capacity(object.targets.len()); // alloc: a handful a call
     for (at, target) in object.targets.iter().enumerate() {
+        if home::unloaded_crate(ctx.db, ctx.krate(), target.ty.as_ref()).is_some() {
+            targets.push((at, target));
+            continue;
+        }
         match bounds_hold(ctx, site.dyn_ty, target.ty.as_ref()) {
             Some(true) => targets.push((at, target)),
             Some(false) => found[at] = Found::OutOfBounds,
@@ -446,6 +454,13 @@ fn seen<'t, 'db>(
 /// loads, the method reports the location a `dyn` call does, and no impl the crate does not
 /// see may specialize it.
 fn sees<'db>(ctx: &Ctx<'_, 'db>, site: &Site<'db>, ty: Ty<'db>) -> std::result::Result<(), Unseen> {
+    // First, before any lookup: the body's crate is not asked for the method of a type of a
+    // crate it does not load. Were it found, it would be a blanket impl's or the compiler's (a
+    // closure's `Fn*`), whose body is still the type's to resolve; and the lookup itself keys
+    // the body's crate's impls by that type, naming two crates that need not know each other.
+    if let Some(krate) = home::unloaded_crate(ctx.db, ctx.krate(), ty) {
+        return Err(Unseen::Unloaded(krate));
+    }
     let mut args: Vec<GenericArg<'db>> = site.args.iter().collect(); // alloc: a call's generic arguments
     args[0] = ty.into();
     let env = ParamEnvAndCrate { param_env: ctx.env, krate: ctx.krate() };
@@ -456,11 +471,6 @@ fn sees<'db>(ctx: &Ctx<'_, 'db>, site: &Site<'db>, ty: Ty<'db>) -> std::result::
         GenericArgs::new_from_slice(&args),
     )
     .map_err(Unseen::NoMethod)?;
-    // A method found for a type of a crate the body's does not load is a blanket impl's or the
-    // compiler's (a closure's `Fn*`), whose body is still the type's to resolve.
-    if let Some(krate) = home::unloaded_crate(ctx.db, ctx.krate(), ty) {
-        return Err(Unseen::Unloaded(krate));
-    }
     // A builtin derive's method: the compiler's, never `#[track_caller]` nor specialized.
     let Either::Left(func) = method else { return Ok(()) };
     let declared = AttrFlags::query(ctx.db, site.method.into()).contains(AttrFlags::TRACK_CALLER);

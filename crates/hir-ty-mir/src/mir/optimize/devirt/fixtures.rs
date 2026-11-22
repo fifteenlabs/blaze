@@ -78,6 +78,32 @@ pub struct Mine(pub u32);
 pub fn run() -> u32 { dep::through(&Mine(1)) }
 "#;
 
+/// Two crates that do not know each other, joined by a third: `dep` calls through `&dyn
+/// Shape<Out = u32>` and `&dyn Plain` of `shapes`, `other` makes its `Mine` both, and `main`
+/// passes an `other::Mine` to each. The program makes objects of `Mine`, a type `dep` can't
+/// name, as a `turso_core` body's `dyn Fn` reached a closure of a crate it does not depend
+/// on. `dep`'s own `Own` is both as well.
+const UNRELATED: &str = r#"
+//- minicore: sized, copy, unsize, coerce_unsized, dispatch_from_dyn
+//- /shapes.rs crate:shapes
+pub trait Shape { type Out; fn area(&self) -> u32; }
+pub trait Plain { fn size(&self) -> u32; }
+//- /other.rs crate:other deps:shapes
+pub struct Mine(pub u32);
+impl shapes::Shape for Mine { type Out = u32; fn area(&self) -> u32 { self.0 * 2 } }
+impl shapes::Plain for Mine { fn size(&self) -> u32 { self.0 * 3 } }
+//- /dep.rs crate:dep deps:shapes
+pub struct Own(pub u32);
+impl shapes::Shape for Own { type Out = u32; fn area(&self) -> u32 { self.0 } }
+impl shapes::Plain for Own { fn size(&self) -> u32 { self.0 } }
+pub fn through(shape: &dyn shapes::Shape<Out = u32>) -> u32 { shape.area() }
+pub fn plain(shape: &dyn shapes::Plain) -> u32 { shape.size() }
+//- /main.rs crate:main deps:dep,other,shapes
+pub fn run() -> u32 {
+    dep::through(&other::Mine(1)) + dep::through(&dep::Own(2)) + dep::plain(&other::Mine(3))
+}
+"#;
+
 /// A `#[track_caller]` method whose trait's declaration is not: through `&dyn Lines` it
 /// reports the location a `dyn` call gives it, never the call's.
 const TRACKED: &str = r#"
@@ -326,9 +352,10 @@ fn devirtualized_body_is_the_same_bytes_twice() {
     assert_eq!(print(), print());
 }
 
-/// The `dyn` call in `dep` of an object only `main` makes stays virtual: `dep` sees no impl
-/// of `Shape` for `Mine`, so a direct call there would name a method its crate can't find.
-/// The site's digest is not the object's, as what `dep` sees follows from its dependencies.
+/// The `dyn` call in `dep` of an object only `main` makes stays virtual: `dep` does not load
+/// `main`, so it sees no impl of `Shape` for `Mine` and is not asked for one; a direct call
+/// there would name a method its crate can't find. The site's digest is not the object's, as
+/// what `dep` sees follows from its dependencies.
 #[test]
 fn a_type_of_a_crate_the_body_does_not_depend_on_stays_virtual() {
     devirtualized_in(
@@ -342,7 +369,7 @@ fn a_type_of_a_crate_the_body_does_not_depend_on_stays_virtual() {
                 .find(|it| it.contains("outcome=\"kept\""))
                 .expect("the kept call's event");
             assert!(
-                kept.contains("can't name the method") && kept.contains("finds no method"),
+                kept.contains("can't name the method") && kept.contains("names the crate main"),
                 "{kept}"
             );
             let unseen = devirt::site_digest(&object.digest, &[4]).0;
@@ -399,6 +426,56 @@ fn a_seen_type_is_compared_and_an_unseen_one_left_to_the_dyn_call() {
             assert_eq!(
                 body.inlined.devirtualized,
                 [devirt::site_digest(&object.digest, &[3, 4]).0],
+                "{events:?}"
+            );
+        },
+    );
+}
+
+/// A type of a crate the body's crate neither depends on nor is depended on by is left to the
+/// `dyn` call, and the pass never asks `dep` about it: not whether it meets the object's
+/// projection bounds, not for its method. Either question keys a lookup of `dep`'s impls by a
+/// type of `other`, a key naming two unrelated crates, which blaze-memo refuses ("outside its
+/// home's declared borrows"), as `turso_sdk_kit`'s build hit with a closure behind `dyn Fn`.
+/// `Own`, which `dep` names, is still compared and called directly.
+#[test]
+fn a_type_of_an_unrelated_crate_is_left_to_the_dyn_call_unasked() {
+    devirtualized_in(
+        UNRELATED,
+        "through",
+        &[("Shape", &["Own", "Mine"], Made::Closed)],
+        |_, body, object, events| {
+            assert_eq!(calls(body).iter().filter(|it| **it).count(), 1, "{events:?}");
+            assert!(
+                events
+                    .iter()
+                    .any(|it| it.contains("outcome=\"compared\"") && it.contains("targets=1")),
+                "{events:?}"
+            );
+            assert_eq!(
+                body.inlined.devirtualized,
+                [devirt::site_digest(&object.digest, &[3, 4]).0],
+                "{events:?}"
+            );
+        },
+    );
+    devirtualized_in(
+        UNRELATED,
+        "plain",
+        &[("Plain", &["Mine"], Made::Closed)],
+        |_, body, object, events| {
+            assert_eq!(calls(body), [true], "{events:?}");
+            let kept = events
+                .iter()
+                .find(|it| it.contains("outcome=\"kept\""))
+                .expect("the kept call's event");
+            assert!(
+                kept.contains("names the crate other") && kept.contains("does not load"),
+                "{kept}"
+            );
+            assert_eq!(
+                body.inlined.devirtualized,
+                [devirt::site_digest(&object.digest, &[4]).0],
                 "{events:?}"
             );
         },
