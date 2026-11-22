@@ -91,22 +91,28 @@ impl ModDir {
             }
         };
         let stem = buf.len();
-        // The files of the VFS first. When none of them is there, a file outside every source
-        // root, read from disk as rustc reads every module's file: a `#[path]` module outside
-        // the package, or a module of such a file (`Db::module_source`, an input the crate is
-        // noted as reading, so its edit reruns this).
-        for from_disk in [false, true] {
+        // Every candidate in the anchor's own source root first, then in the VFS's other
+        // roots (`Db::resolve_path`: a path another root names), then a file outside every
+        // source root, read from disk as rustc reads every module's file: a `#[path]` module
+        // outside the package, or a module of such a file (`Db::module_source`, an input the
+        // crate is noted as reading, so its edit reruns this). The own root first because a
+        // candidate looked up in the other roots and missing there (`name.rs` of a module
+        // whose file is `name/mod.rs`) is read again whenever any root names a new path, as
+        // every build script's `OUT_DIR` does in a cold build: asked that way, nearly every
+        // crate, `core` among them, was made again at each one.
+        for pass in [Where::OwnRoot, Where::Vfs, Where::Disk] {
             let mut in_vfs = false;
             for suffix in suffixes {
                 buf.truncate(stem);
                 buf.push_str(suffix);
                 let path = AnchoredPath { anchor, path: buf.as_str() };
-                let found = match from_disk {
-                    false => db.resolve_path(path),
-                    true => db.module_source(krate, path),
+                let found = match pass {
+                    Where::OwnRoot => db.resolve_path_in_root(path),
+                    Where::Vfs => db.resolve_path(path),
+                    Where::Disk => db.module_source(krate, path),
                 };
                 if let Some(file_id) = found {
-                    in_vfs = !from_disk;
+                    in_vfs = pass != Where::Disk;
                     let is_mod_rs = buf.ends_with("/mod.rs");
 
                     let root_dir_owner = is_mod_rs || attr_path.is_some();
@@ -156,6 +162,17 @@ impl ModDir {
         };
         Err(candidate_files)
     }
+}
+
+/// Where [`ModDir::resolve_declaration`] looks for a module's file, in order.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Where {
+    /// The anchor's own source root ([`Db::resolve_path_in_root`]).
+    OwnRoot,
+    /// Every source root of the VFS ([`Db::resolve_path`]).
+    Vfs,
+    /// The disk, outside every source root ([`Db::module_source`]).
+    Disk,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, blaze_memo::Home)]

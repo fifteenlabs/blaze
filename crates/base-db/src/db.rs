@@ -448,16 +448,26 @@ impl Db {
     /// root, or else one another source root names (a `#[path]` module outside its package),
     /// tracked through [`crate::named`] so a root that names it later reruns the reader.
     pub fn resolve_path(&self, path: AnchoredPath<'_>) -> Option<FileId> {
-        let root = self.file_source_root(path.anchor).source_root_id(self);
-        let root = self.source_root(root).source_root_ref(self);
-        if let Some(file) = root.resolve_path(path) {
+        if let Some(file) = self.resolve_path_in_root(path) {
             return Some(file);
         }
+        let root = self.file_source_root(path.anchor).source_root_id(self);
+        let root = self.source_root(root).source_root_ref(self);
         // clone: only for a path outside the anchor's source root, rare; `join` makes one too.
         let mut target = root.path_for_file(&path.anchor)?.clone();
         target.pop();
         let target = target.join(path.path)?;
         crate::named::lookup(self, &target)
+    }
+
+    /// The file of the anchor's own source root that `path` names relative to its anchor,
+    /// reading that root alone: a caller with several candidates for one file (a module's
+    /// `name.rs` and `name/mod.rs`) asks each here first, so the ones the root has never
+    /// reach [`crate::named`], whose miss makes the reader run again whenever any source root
+    /// names a new path.
+    pub fn resolve_path_in_root(&self, path: AnchoredPath<'_>) -> Option<FileId> {
+        let root = self.file_source_root(path.anchor).source_root_id(self);
+        self.source_root(root).source_root_ref(self).resolve_path(path)
     }
 
     /// The file a source root names at `path`, tracked as [`Db::resolve_path`]'s lookup outside
