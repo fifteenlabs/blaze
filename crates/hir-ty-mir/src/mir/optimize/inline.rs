@@ -625,7 +625,7 @@ fn shipped(options: MirOptions) -> MirOptions {
 /// whether other crates may build its body into theirs. rustc infers it for a small leaf
 /// function only where its inliner runs and the build is not incremental, which `inline`
 /// says.
-#[blaze_memo::tracked(returns(copy))]
+#[blaze_memo::tracked(returns(copy), pass)]
 fn cross_crate_inlinable(db: &Db, func: FunctionId, options: MirOptions) -> bool {
     if let Some(written) = written_cross_crate_inlinable(db, func) {
         return written;

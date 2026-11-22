@@ -248,7 +248,7 @@ pub fn instance_identity<'db>(
     })
 }
 
-#[blaze_memo::tracked(returns(ref), owns, cycle_result = identity_cycle)]
+#[blaze_memo::tracked(returns(ref), owns, pass, cycle_result = identity_cycle)]
 fn identity_of(
     db: &Db,
     instance: Instance,
@@ -579,7 +579,7 @@ enum Op {
 
 /// The sites of `subject`'s generic body under `options`. It reads no argument, so every
 /// instance of the body shares one.
-#[blaze_memo::tracked(returns(ref), owns)]
+#[blaze_memo::tracked(returns(ref), owns, pass)]
 pub(crate) fn sites<'db>(
     db: &'db Db,
     subject: Subject,
