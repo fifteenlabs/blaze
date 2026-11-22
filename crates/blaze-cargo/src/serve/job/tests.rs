@@ -36,6 +36,7 @@ fn setup(runs: u64, runs_end: u64) -> Setup {
         slots: "/s/slots".into(),
         premises: crate::serve::daemon::Premises { engine: "/s/blaze-engine".into(), library: None },
         stores: stores(),
+        kept_images: 1 << 30,
     }
 }
 
@@ -508,7 +509,7 @@ fn an_answered_jobs_placement_is_its_settlings_and_keeps_its_path_busy() {
 
 #[test]
 fn an_output_path_is_interned_once_and_found_among_its_units_outputs() {
-    let mut paths = Paths::<Real>::new();
+    let mut paths = Paths::<Real>::new(1 << 30);
     let a = paths.intern("/w/target/debug/a");
     let b = paths.intern("/w/target/debug/b");
     assert_eq!(paths.intern("/w/target/debug/a"), a);

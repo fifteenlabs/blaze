@@ -36,6 +36,8 @@
 
 pub(super) mod doing;
 mod fronts;
+#[blaze::sans_io]
+pub(super) mod kept;
 // The request certificate and its machine, in a crate with no compiler in it (a client alone
 // drives the same machine over a slot): `super::certificate` and `super::request` resolve here.
 use blaze_certify::{certificate, request};
@@ -345,6 +347,8 @@ pub struct Setup {
     /// The daemon's two stores as its tasks read them, with no pool: each read is one direct
     /// read into the reading task's frame ([`super::direct`]). Every job's input lends it.
     pub stores: Arc<super::direct::Stores>,
+    /// What the link images kept between links may hold together ([`kept::budget`]).
+    pub kept_images: u64,
 }
 
 /// Every fetch of a batch that failed (`failed`, places in `fetches`), as one error: each
@@ -2129,10 +2133,8 @@ struct Paths<S: Steps> {
     /// file is still so is not placed again.
     placed: Vec<Option<Placement>>,
     /// The image kept linked there: moved into the compile that relinks it and back once it
-    /// ends ([`Image`]). Nothing lets one go for memory: the kernel's limit is the ceiling.
-    images: Vec<Option<Image<S>>>,
-    /// How many of `images` are some.
-    kept: u32,
+    /// ends ([`Image`]), unless the kept images' budget lets it go ([`kept`]).
+    images: kept::Shelf<Image<S>>,
     /// The images a unit links beside its planned outputs (a library's doctests, each its own
     /// program, under its runner's `.doctests` directory), by the unit's first output: taken
     /// with that output's, so an edit relinks the one example it changed.
@@ -2143,14 +2145,14 @@ struct Paths<S: Steps> {
 }
 
 impl<S: Steps> Paths<S> {
-    fn new() -> Paths<S> {
+    /// No path yet; the kept images held to `budget` bytes ([`kept::budget`]).
+    fn new(budget: u64) -> Paths<S> {
         Paths {
             ids: HashMap::new_in(Global),
             names: Vec::new(),  // alloc: none until the first path
             files: Vec::new(),  // alloc: none until the first path
             placed: Vec::new(), // alloc: none until the first path
-            images: Vec::new(), // alloc: none until the first path
-            kept: 0,
+            images: kept::Shelf::new(budget),
             extras: HashMap::new_in(Global),
             back: Arc::new(SegQueue::new()), // alloc: once for the daemon's life
         }
@@ -2166,7 +2168,7 @@ impl<S: Steps> Paths<S> {
         self.names.push(name);
         self.files.push(FileName::new(path.trim_start_matches('/')));
         self.placed.push(None);
-        self.images.push(None);
+        self.images.path();
         id
     }
 
@@ -2208,33 +2210,49 @@ impl<S: Steps> Paths<S> {
     }
 
     /// The images kept at `ids`, moved out for a compile; a path with none kept is laid out
-    /// whole by its link ([`super::work::Linking::First`]). The images of compiles that gave
-    /// way come back first.
+    /// whole by its link ([`super::work::Linking::First`]), which is said here for a path whose
+    /// image the budget let go. The images of compiles that gave way come back first, and the
+    /// pass they may call for runs only once `ids`' images are out, so it never lets go of an
+    /// image this link is about to patch.
     fn take_images(&mut self, ids: &[u32]) -> Vec<Image<S>> {
+        let mut back = false;
         while let Some(image) = self.back.pop() {
-            self.keep_one(&[], image);
+            self.keep_one(&[], image, false);
+            back = true;
         }
         let mut images = Vec::new(); // alloc: none unless an image is kept at an output
         let extras = ids.first().and_then(|first| self.extras.get(first));
         for &id in ids.iter().chain(extras.into_iter().flatten()) {
-            if let Some(image) = self.images[id as usize].take() {
-                self.kept -= 1;
-                images.push(image);
+            let (image, let_go) = self.images.take(id);
+            if let_go {
+                tracing::info!(
+                    target: "blaze",
+                    path = &*self.names[id as usize],
+                    budget = self.images.budget(),
+                    "link of a path whose kept image was let go past the kept link images' budget: none is \
+                     kept, so it is laid out whole"
+                );
             }
+            images.extend(image);
+        }
+        if back {
+            self.evict();
         }
         images
     }
 
     /// Images a compile gave back after linking them, kept at their paths, `ids` the unit's
-    /// outputs.
+    /// outputs; then the kept images held to their budget.
     fn keep(&mut self, ids: &[u32], images: Vec<Image<S>>) {
         for image in images {
-            self.keep_one(ids, image);
+            self.keep_one(ids, image, true);
         }
+        self.evict();
     }
 
-    /// `image` kept at its path, rested ([`Kept::rest`]).
-    fn keep_one(&mut self, ids: &[u32], mut image: Image<S>) {
+    /// `image` kept at its path, rested and weighed ([`Kept::rest`], [`Kept::held`]):
+    /// `relinked` when a compile linked it, else as a compile that gave way took it.
+    fn keep_one(&mut self, ids: &[u32], mut image: Image<S>, relinked: bool) {
         image.kept.rest();
         let id = self.find(ids, &image.path);
         if let Some(&first) = ids.first()
@@ -2246,10 +2264,56 @@ impl<S: Steps> Paths<S> {
                 extras.push(id);
             }
         }
-        let id = id as usize;
-        if self.images[id].replace(image).is_none() {
-            self.kept += 1;
+        match relinked {
+            true => self.images.keep(id, image),
+            false => self.images.put_back(id, image),
         }
+    }
+
+    /// Lets go of kept images until they fit their budget ([`kept::Shelf::evict`]): each one
+    /// is dropped there, its memory given back.
+    fn evict(&mut self) {
+        let (held, budget) = (self.images.held(), self.images.budget());
+        if held <= budget {
+            return;
+        }
+        let _span = tracing::info_span!(
+            target: "blaze",
+            "kept link images evict",
+            held,
+            budget,
+            kept = self.images.kept(),
+        )
+        .entered();
+        for gone in self.images.evict() {
+            tracing::info!(
+                target: "blaze",
+                path = &*self.names[gone.id as usize],
+                bytes = gone.bytes,
+                budget,
+                kept = self.images.kept(),
+                "kept link image let go past the kept link images' budget: the next link of it lays it out whole"
+            );
+        }
+        if self.images.held() > budget {
+            tracing::info!(
+                target: "blaze",
+                held = self.images.held(),
+                budget,
+                kept = self.images.kept(),
+                "the kept link images are over their budget with every other let go: the rest are live or the last linked"
+            );
+        }
+    }
+}
+
+impl<S: Steps> kept::Weighed for Image<S> {
+    fn held(&self) -> u64 {
+        self.kept.held()
+    }
+
+    fn live(&self) -> bool {
+        self.kept.live()
     }
 }
 
@@ -4954,6 +5018,7 @@ impl<S: Steps> Jobs<S> {
         let run_slots = bits.min(RUN_SLOT_BITS);
         let own = Tagged::new(OWN_SLOT_BITS, OWN_GENERATION_BITS, MemTag::Io)?;
         let runs = Tagged::new(run_slots, bits - run_slots, MemTag::Usercode)?;
+        let paths = Paths::new(setup.kept_images);
         Ok(Jobs {
             setup,
             asked: Vec::new(), // alloc: none until the session asks
@@ -4970,7 +5035,7 @@ impl<S: Steps> Jobs<S> {
             queued: Vec::new(), // alloc: none until an output waits for its path
             patching: HashMap::new_in(Global),
             firsts: Vec::new_in(Global), // alloc: empty, allocates nothing
-            paths: Paths::new(),
+            paths,
             own,
             runs,
             put: blaze_cas::Tickets::default(),
@@ -11282,7 +11347,7 @@ fn answer<S: Steps>(job: &Job<S>, paths: &Paths<S>, steps: &Arc<S>) -> Result<St
         Work::Tables => {
             // alloc: once per tables job
             let images: Vec<(&'static str, u64, u64)> =
-                paths.images.iter().flatten().flat_map(|it| it.kept.tables()).collect();
+                paths.images.iter().flat_map(|it| it.kept.tables()).collect();
             Does::Tables { front: lowered()?, images }
         }
         Work::Trace(_) => {

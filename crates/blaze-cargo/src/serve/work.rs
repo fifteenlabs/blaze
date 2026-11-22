@@ -1013,8 +1013,8 @@ pub trait KeptDb: Send + 'static {
 pub trait Kept: Send + 'static {
     /// Its tables as the linker counts them: name, elements, bytes ([`Response::Tables`]).
     fn tables(&self) -> Vec<(&'static str, u64, u64)>;
-    /// The bytes it holds while kept between links. Nothing reads it since the kept images'
-    /// budget went with the memory gate (2026-11-13).
+    /// The bytes it holds while kept between links: what the kept images' budget weighs it
+    /// by (`job::kept`).
     fn held(&self) -> u64;
     /// Whether a run of user code maps it now (a dev executable's running program): such an
     /// image is never let go, or the next link could not patch what runs.

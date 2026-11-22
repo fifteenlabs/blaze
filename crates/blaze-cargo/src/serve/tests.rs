@@ -1983,6 +1983,7 @@ fn options() -> Options {
         profiling: None,
         without: super::daemon::Without::default(),
         premises: super::daemon::Premises::of_this_process().expect("the test's own executable"),
+        kept_images: 1 << 30,
         unheld: None,
     }
 }

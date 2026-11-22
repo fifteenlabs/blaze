@@ -4,7 +4,8 @@
 //! client finds none, with that client's environment; a later client with other values would
 //! build under the first one's (a client with `BLAZE_DAEMON_MEMORY_GB=100` talked to a daemon
 //! started with 80, which kept 80 and failed ten minutes into the build; that limit was
-//! deleted with memory admission, 2026-11-13).
+//! deleted with memory admission, 2026-11-13, and the variable now sizes only the kept link
+//! images' budget, `job::kept`).
 //!
 //! So the daemon says what it was started with ([`blaze_api::Status::settings`], made by
 //! [`of_daemon`]), and a client that may start a daemon compares the settings it sets with
@@ -84,6 +85,9 @@ pub const STARTED_WITH: &[&str] = &[
     "BLAZE_LEAN_PROVER",
     // blaze-alloc-count's tracing (`OnceLock`).
     "BLAZE_ALLOC_TRACE",
+    // The memory the daemon may hold, of which the kept link images' budget is a part
+    // (`job::kept::limit`, read once at the start).
+    super::job::kept::MEMORY_VAR,
     // The parts of a good image the start leaves unused (`serve::engine`, read once).
     super::daemon::RESTORE_WITHOUT,
     // The toolchain the process keys as (`serve::dev_toolchain`, handed over as the program

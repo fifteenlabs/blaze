@@ -508,6 +508,48 @@ fn a_kept_image_is_taken_only_for_its_own_output_and_layout() {
     );
 }
 
+/// An image the kept link images' budget let go is linked again from nothing: its path finds
+/// none kept and says so, so its link stages against a fresh image of its output, a first link
+/// (which blaze-link's `a_patched_file_behaves_as_a_fresh_link` holds to the file a patch makes).
+/// The image linked last stays kept and is the one its own next link patches. Control: under a
+/// budget that holds both, neither is let go.
+#[test]
+fn a_kept_image_let_go_past_the_budget_is_linked_again_from_a_fresh_image() {
+    use crate::serve::job::kept::{LetGo, Shelf, Weighed};
+    let output = shared(&["f"]);
+    let (old, hot) = ("/w/target/debug/build/x-1/build-script-build", "/w/target/debug/app");
+    let weight = kept(old, &output).held();
+    assert!(weight > 0, "a kept image weighs what it holds");
+
+    let mut roomy = Shelf::new(2 * weight);
+    roomy.path();
+    roomy.path();
+    roomy.keep(0, kept(old, &output));
+    roomy.keep(1, kept(hot, &output));
+    assert!(roomy.evict().is_empty(), "both fit");
+
+    let mut shelf = Shelf::new(weight);
+    shelf.path();
+    shelf.path();
+    shelf.keep(0, kept(old, &output));
+    shelf.keep(1, kept(hot, &output));
+    assert_eq!(shelf.evict(), [LetGo { id: 0, bytes: weight }], "the least recently linked");
+    assert_eq!((shelf.kept(), shelf.held()), (1, weight));
+
+    let (image, let_go) = shelf.take(0);
+    assert!(image.is_none() && let_go, "none kept, and the take says it was let go");
+    let mut images: Vec<KeptImage> = image.into_iter().collect(); // alloc: a test's
+    let (fresh, changed, relaid) = kept_image(&mut images, old, &output, None).unwrap();
+    assert!(fresh.rows.functions.is_empty() && changed.is_none() && !relaid);
+    assert_eq!(linking(changed, Laid::Whole, true), Linking::First);
+
+    let (image, let_go) = shelf.take(1);
+    assert!(!let_go);
+    let mut images: Vec<KeptImage> = image.into_iter().collect(); // alloc: a test's
+    let (linked, changed, relaid) = kept_image(&mut images, hot, &output, None).unwrap();
+    assert_eq!((linked.rows.functions.len(), changed, relaid), (1, Some(OutputFields::default()), false));
+}
+
 /// A link blaze-link refused for want of room, which a link from scratch could not take
 /// either (a kept image out of room is linked from scratch first, `Full::NoRoom`), names the
 /// image, what overflowed and that the limit is the output's; any other refusal says no such
