@@ -287,11 +287,45 @@ impl Library {
 }
 
 /// The settled state of a crate that settles: its digest ([`start_digest`]), and the statics,
-/// of the database `at` (a static's ID is of its database), to run a call from it.
+/// first left in the database `at`, to run a call from it. Each static by its item key: the
+/// library outlives the snapshot that settled it, and an id of a static dies with its crate's
+/// arena, which a write to the crate renews; a run from it finds each in the snapshot asking
+/// ([`Settled::in_snapshot`]).
 struct Settled {
     digest: ContentId,
     at: Nonce,
-    statics: Vec<(StaticId, Vec<u8>)>,
+    statics: Vec<(blaze_items::ItemKey, Vec<u8>)>,
+}
+
+impl Settled {
+    /// `statics`, as a run in `db` left them, held by their keys.
+    fn keyed(db: &Db, statics: &[(StaticId, Vec<u8>)]) -> Vec<(blaze_items::ItemKey, Vec<u8>)> {
+        statics
+            .iter()
+            .map(|(id, bytes)| {
+                // clone: a settled static's bytes, kept once a library
+                (blaze_items::item_key(db, blaze_items::ItemId::Static(*id)), bytes.clone())
+            })
+            .collect() // alloc: once a library, the settled state
+    }
+
+    /// `keyed`, a settled state's statics, as `db`'s snapshot has them, or `None` where the
+    /// snapshot has no static of one of their keys.
+    fn in_snapshot(
+        db: &Db,
+        keyed: &[(blaze_items::ItemKey, Vec<u8>)],
+    ) -> Option<Vec<(StaticId, Vec<u8>)>> {
+        keyed
+            .iter()
+            .map(|(key, bytes)| match blaze_items::resolve(db, *key) {
+                // clone: the statics a run from the settled state starts from
+                Some(blaze_items::Resolved::Item(blaze_items::ItemId::Static(id))) => {
+                    Some((id, bytes.clone()))
+                }
+                _ => None,
+            })
+            .collect() // alloc: once per run from the settled state
+    }
 }
 
 /// A calling crate's roots with their other spellings and machine-wide directories, and what
@@ -1170,8 +1204,12 @@ impl Evaluated {
             return;
         }
         let session = self.library.session(db, calling);
-        // clone: the statics a run ahead starts from, once per call run ahead
-        let preset = session.lock().statics.clone();
+        // clone: the statics a run ahead starts from, once per call run ahead, with the
+        // revision they are of
+        let (at, preset) = {
+            let held = session.lock();
+            (held.at, held.statics.clone())
+        };
         let this = self.kept(db, calling, call);
         let _span = tracing::info_span!(
             target: "blaze",
@@ -1191,8 +1229,9 @@ impl Evaluated {
         };
         let mut held = session.lock();
         // A turn already found a run ahead stale, or a static now holds an address: no turn
-        // takes this one.
-        if held.serial || held.holds {
+        // takes this one. Nor does one of a session started again for another revision since,
+        // whose statics are of another snapshot than the ones this run named.
+        if held.at != at || held.serial || held.holds {
             return;
         }
         held.ahead.push(Ahead { this, preset, ran });
@@ -1280,7 +1319,7 @@ impl Evaluated {
     ) -> Result<Result<(), &'static str>, ProcMacroExpansionError> {
         const DIFFERS: &str = "its macro's crate settles, yet it gives otherwise from the fresh state than from the settled one, or its first calls leave other states: what it gives depends on whether it ran first";
         let library = &*self.library;
-        // Which database: a `StaticId` belongs to its database's arenas.
+        // Which database: the settled state is one a first call of this database left.
         let at = db.nonce();
         // The settled state, and the statics to run the other state from: none for the fresh.
         let other: Vec<(StaticId, Vec<u8>)> = match (from.replayed, from.start) {
@@ -1295,6 +1334,8 @@ impl Evaluated {
                 let Some(digest) = start_digest(db, &statics) else {
                     return Ok(Err(concat!("its macro's crate settles, and it was not shown to give the same from the fresh state as from the settled one", ": the state it left has no digest")));
                 };
+                // Keyed before the lock, which no query is made under.
+                let keyed = Settled::keyed(db, &statics);
                 let mut settled = library.settled.lock();
                 if settled.as_ref().is_some_and(|it| it.digest != digest) {
                     drop(settled);
@@ -1303,16 +1344,22 @@ impl Evaluated {
                     }
                     return Ok(Err(DIFFERS));
                 }
-                // clone: as above
-                *settled = Some(Settled { digest, at, statics: statics.clone() });
+                *settled = Some(Settled { digest, at, statics: keyed });
                 drop(settled);
                 statics
             }
-            (false, None) => match &*library.settled.lock() {
-                // clone: once per such call, the statics it runs from
-                Some(it) if it.at == at => it.statics.clone(),
-                _ => return Ok(Err(concat!("its macro's crate settles, and it was not shown to give the same from the fresh state as from the settled one", ": it ran from the fresh state and left it, and no first call of this database has left the settled state yet"))),
-            },
+            (false, None) => {
+                // clone: once per such call, the keys and bytes it runs from, found in this
+                // snapshot outside the lock, which no query is made under
+                let keyed = match &*library.settled.lock() {
+                    Some(it) if it.at == at => it.statics.clone(),
+                    _ => return Ok(Err(concat!("its macro's crate settles, and it was not shown to give the same from the fresh state as from the settled one", ": it ran from the fresh state and left it, and no first call of this database has left the settled state yet"))),
+                };
+                match Settled::in_snapshot(db, &keyed) {
+                    Some(statics) => statics,
+                    None => return Ok(Err(concat!("its macro's crate settles, and it was not shown to give the same from the fresh state as from the settled one", ": a static of the settled state is not in this snapshot"))),
+                }
+            }
             // From the settled state: the other is the fresh one.
             (false, Some(digest)) => {
                 if library.settled.lock()

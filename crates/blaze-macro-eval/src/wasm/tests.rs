@@ -885,11 +885,18 @@ fn counter_crate() -> (Db, base_db::Crate, hir_def::StaticId, [u8; 32]) {
 
 /// A crate of `source`, which declares one static, its static, and the static's item key.
 fn crate_with_static(source: &str) -> (Db, base_db::Crate, hir_def::StaticId, [u8; 32]) {
-    use hir_def::{ModuleDefId, test_items};
     let db = hir_expand::fixture::db(source).into_db();
-    let krate = hir_expand::fixture::test_crate(&db);
-    let id = blaze_memo::attach(&db, || {
-        test_items::declarations(&db, krate)
+    let (krate, id) = the_static(&db);
+    let item = blaze_items::item_key(&db, blaze_items::ItemId::Static(id)).0.0;
+    (db, krate, id, item)
+}
+
+/// The fixture crate of `db` and its one static, as `db`'s snapshot has them.
+fn the_static(db: &Db) -> (base_db::Crate, hir_def::StaticId) {
+    use hir_def::{ModuleDefId, test_items};
+    let krate = hir_expand::fixture::test_crate(db);
+    let id = blaze_memo::attach(db, || {
+        test_items::declarations(db, krate)
             .into_iter()
             .find_map(|it| match it {
                 ModuleDefId::StaticId(id) => Some(id),
@@ -897,8 +904,53 @@ fn crate_with_static(source: &str) -> (Db, base_db::Crate, hir_def::StaticId, [u
             })
             .expect("the fixture's static")
     });
-    let item = blaze_items::item_key(&db, blaze_items::ItemId::Static(id)).0.0;
-    (db, krate, id, item)
+    (krate, id)
+}
+
+/// A static a module watched before a write renewed its crate's arena (giving the crate its
+/// expanders, as a build gives a proc-macro crate them after the module loaded) is the static
+/// of the snapshot that runs: a run is given the state by that snapshot's id, and says what it
+/// left by it, so the session's digest of the state (`expander::start_digest`, which reads the
+/// static's item key) reads no dead id. Until 2026-11-22 the list held the id found at load,
+/// and every expansion after the renewal that left state panicked "arena … is dead" in the
+/// digest (fifteen's cold build: serde_with, toml_edit, strum and about 20 crates, under
+/// nameres's collection and under bodies). The control is the id found at load, dead now.
+#[test]
+fn a_static_watched_before_its_crates_arena_is_renewed_is_the_one_of_the_snapshot_that_runs() {
+    let mut fixture = hir_expand::fixture::db("pub static mut COUNT: u32 = 0;");
+    let (krate, loaded) = the_static(fixture.db());
+    let item = blaze_items::item_key(fixture.db(), blaze_items::ItemId::Static(loaded)).0.0;
+    let (mut library, _) =
+        Library::load_with(&modules(), &binary(&counting(&item, false)), None, WHAT).unwrap();
+    library.watch(fixture.db(), krate).unwrap();
+
+    fixture.set_proc_macros(krate, Vec::new());
+    let db = fixture.db();
+    assert!(
+        blaze_memo::Database::memo(db).live(loaded).is_err(),
+        "the write renewed the crate's arena, so the static's id found at load is dead"
+    );
+    let (_, now) = the_static(db);
+    let input = [a_plus()];
+    let mut spent = Spent::default();
+    let first =
+        library.expand(db, &Env::default(), &[(0, given(db, &input))], &[], "/", &mut spent).unwrap();
+    // Read as the session's digest reads it, which panicked on the id found at load.
+    assert_eq!(
+        blaze_items::item_key(db, blaze_items::ItemId::Static(first.statics[0].0)).0.0,
+        item,
+        "the static it left is read in this snapshot"
+    );
+    assert_eq!(first.statics, [(now, vec![1, 0, 0, 0], false)], "named by this snapshot's id");
+    let preset = [(now, first.statics[0].1.clone())];
+    let second = library
+        .expand(db, &Env::default(), &[(0, given(db, &input))], &preset, "/", &mut spent)
+        .unwrap();
+    assert_eq!(
+        second.statics,
+        [(now, vec![2, 0, 0, 0], false)],
+        "given the state by this snapshot's id, it started from the first's 1"
+    );
 }
 
 /// A static a macro's run changes is what it left, and the next call's fresh instance is given

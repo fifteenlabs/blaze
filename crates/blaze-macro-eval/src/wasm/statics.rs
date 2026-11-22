@@ -149,11 +149,15 @@ impl List {
     }
 }
 
-/// A watched static: which, its path as errors name it, and its records' range of
-/// [`Statics::records`].
+/// A watched static: which, by its item key, its path as errors name it, and its records' range
+/// of [`Statics::records`].
 #[derive(Debug)]
 pub(crate) struct Watched {
-    pub(crate) id: StaticId,
+    /// By its key, as the module's list names it: an id of it would die with its crate's arena,
+    /// which a write to the crate renews (a proc-macro crate's, when its expanders are given),
+    /// while the module and so this list are kept across snapshots. Each run finds it in the
+    /// snapshot that runs it ([`Statics::id`]).
+    pub(crate) key: ItemKey,
     pub(crate) path: Box<str>,
     pub(crate) records: Range<usize>,
 }
@@ -239,7 +243,7 @@ impl Statics {
             let start = statics.records.len();
             statics.records.extend_from_slice(&list.records[records.clone()]);
             statics.watched.push(Watched {
-                id,
+                key: ItemKey(*item),
                 path: path.into_boxed_str(),
                 records: start..statics.records.len(),
             });
@@ -293,15 +297,26 @@ impl Statics {
         false
     }
 
-    /// Where `bytes` of watched static `id`, as [`Statics::read`] gives them, are written: each
-    /// record's address and its part of the bytes. `None` when `id` is not watched or the bytes
-    /// are not its size.
+    /// The static watched static `at` is in `db`'s snapshot, found by its key: `None` where
+    /// the snapshot has no static of that key.
+    pub(crate) fn id(&self, db: &Db, at: usize) -> Option<StaticId> {
+        match blaze_items::key::resolve(db, self.watched[at].key) {
+            Some(Resolved::Item(ItemId::Static(id))) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Where `bytes` of static `id` of `db`'s snapshot, as [`Statics::read`] gives them, are
+    /// written: each record's address and its part of the bytes. `None` when `id` is not
+    /// watched or the bytes are not its size.
     pub(crate) fn places<'b>(
         &self,
+        db: &Db,
         id: StaticId,
         bytes: &'b [u8],
     ) -> Option<impl Iterator<Item = (u32, &'b [u8])> + use<'_, 'b>> {
-        let at = self.watched.iter().position(|it| it.id == id)?;
+        let key = blaze_items::item_key(db, ItemId::Static(id));
+        let at = self.watched.iter().position(|it| it.key == key)?;
         (self.span(at).len() == bytes.len()).then(|| {
             let mut offset = 0;
             self.records[self.watched[at].records.clone()].iter().map(move |&(addr, len)| {

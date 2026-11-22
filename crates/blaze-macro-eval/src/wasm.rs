@@ -322,7 +322,7 @@ impl Library {
         // alloc: once per run, where the state it is given is written
         let mut writes = Vec::with_capacity(preset.len());
         for (id, bytes) in preset {
-            let Some(places) = statics.places(*id, bytes) else {
+            let Some(places) = statics.places(db, *id, bytes) else {
                 // alloc: error path
                 return Err(Stop(format!(
                     "was given {} bytes of state for a static its module does not list as {:?}",
@@ -383,19 +383,20 @@ impl Library {
         spent.peak_bytes = used.peak_bytes;
         spent.over = used.over;
         let mut ran = ran?;
-        ran.statics = self.left(&watch);
+        ran.statics = self.left(db, &watch)?;
         Ok(ran)
     }
 
-    /// The statics `watch` saw the run change, each with its bytes as the run left them and
-    /// whether they hold an address of the instance's heap, which a next instance has only
-    /// when the calls that made it run again in it first ([`Library::run`]).
-    fn left(&self, watch: &Watch) -> Vec<(StaticId, Vec<u8>, bool)> {
+    /// The statics `watch` saw the run change, each as `db`'s snapshot has it, with its bytes
+    /// as the run left them and whether they hold an address of the instance's heap, which a
+    /// next instance has only when the calls that made it run again in it first
+    /// ([`Library::run`]). A static the snapshot no longer has stops the run, naming it.
+    fn left(&self, db: &Db, watch: &Watch) -> Result<Vec<(StaticId, Vec<u8>, bool)>, Stop> {
         let statics = &*self.statics;
         // alloc: once per run, what it left (nothing for most)
         let mut left = Vec::new();
         if !watch.started {
-            return left;
+            return Ok(left);
         }
         for (at, watched) in statics.watched.iter().enumerate() {
             let span = statics.span(at);
@@ -404,8 +405,15 @@ impl Library {
                 continue;
             }
             let holds = statics.holds_heap_address(at, after, watch.memory_len);
-            left.push((watched.id, after.to_vec(), holds)); // alloc: as above
+            let Some(id) = statics.id(db, at) else {
+                // alloc: error path
+                return Err(Stop(format!(
+                    "changed the static `{}`, which the database it ran in no longer has",
+                    watched.path
+                )));
+            };
+            left.push((id, after.to_vec(), holds)); // alloc: as above
         }
-        left
+        Ok(left)
     }
 }
