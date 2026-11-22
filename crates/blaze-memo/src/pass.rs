@@ -42,6 +42,9 @@ pub(crate) const PASS_INDEX: u32 = MAX_ARENAS;
 /// wait for each other's runs.
 static SERIALS: AtomicU64 = AtomicU64::new(1);
 
+/// What runs as each pass drops ([`Pass::on_drop`]).
+static RELEASE: std::sync::OnceLock<fn(u64)> = std::sync::OnceLock::new();
+
 /// The table of one pass over one snapshot. See the module's doc.
 pub struct Pass {
     serial: u64,
@@ -78,8 +81,20 @@ impl Pass {
         count
     }
 
-    pub(crate) fn serial(&self) -> u64 {
+    /// This pass's number: unique in the process, never 0.
+    pub fn serial(&self) -> u64 {
         self.serial
+    }
+
+    /// Has `release` run with each pass's number when the pass drops, after its entries: what
+    /// a cache keyed by the pass's number lets go of. Once per process; a second call with
+    /// another function panics.
+    pub fn on_drop(release: fn(u64)) {
+        let set = RELEASE.get_or_init(|| release);
+        assert!(
+            std::ptr::fn_addr_eq(*set, release),
+            "`Pass::on_drop` was given two functions: a pass's release is one"
+        );
     }
 
     /// Refuses a pass made over another snapshot than `memo`: its entries would have been
@@ -93,6 +108,14 @@ impl Pass {
             self.epoch,
             memo.epoch()
         );
+    }
+}
+
+impl Drop for Pass {
+    fn drop(&mut self) {
+        if let Some(release) = RELEASE.get() {
+            release(self.serial);
+        }
     }
 }
 

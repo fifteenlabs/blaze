@@ -7,7 +7,7 @@ use either::Either;
 use rustc_abi::ReprOptions;
 use rustc_ast_ir::{FloatTy, IntTy, UintTy};
 pub use tls_cache::clear_tls_solver_cache;
-pub(crate) use tls_cache::drop_shared_solver_caches;
+pub(crate) use tls_cache::{drop_shared_solver_caches, scopes_of_pass as tls_cache_scopes_of_pass};
 
 use base_db::{Crate, Db};
 use hir_def::{

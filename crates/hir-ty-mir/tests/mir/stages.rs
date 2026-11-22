@@ -315,3 +315,51 @@ fn a_body_optimized_for_a_pass_is_freed_with_the_pass() {
     });
     assert_eq!(optimized_in_arenas(&db), 1, "the control: through the database, its arena's");
 }
+
+/// A body whose optimizing resolves trait methods: a generic call the inliner looks through.
+const SOLVES: &str = r#"
+//- minicore: sized, copy, clone
+pub trait Twice { fn twice(&self) -> Self; }
+impl<T: Clone> Twice for T { fn twice(&self) -> T { self.clone() } }
+fn pick<T: Twice>(x: &T) -> T { x.twice() }
+pub fn dup(a: u32) -> u32 { pick(&a) }
+"#;
+
+/// The invariant: the trait solver's goals a pass solves (optimizing a body for codegen) are
+/// cached under the pass, and let go when it drops: kept with their crate's, a codegen walk's
+/// goals stayed until the build's end, the largest heap left once its bodies went with the
+/// pass. The next pass gives the same body.
+#[test]
+fn the_goals_a_pass_solves_are_let_go_with_the_pass() {
+    // With read lists kept, as a build's database keeps them: a goal is shared only with its reads.
+    let fx = fixture::db_with_reads(SOLVES);
+    let _ = fx.only_file();
+    let db = fx.into_db();
+    let at = MirOptions::at(MirOptLevel::Release);
+    let mut blocks = Vec::new();
+    for round in 0..2 {
+        let pass = db.in_pass();
+        let serial = pass.pass().expect("a pass's database").serial();
+        blaze_memo::attach(&pass, || {
+            let closes: InferBodyId<'_> = function(&pass, "dup").into();
+            let body = providers::optimized_mir_body_query(&pass, closes, at)
+                .expect("the optimized body of `dup`");
+            blocks.push(body.basic_blocks.len());
+        });
+        // The first pass solves what the body's inference and optimizing ask; the second finds
+        // the inference in its arena and may solve nothing.
+        if round == 0 {
+            assert!(
+                hir_ty::evict::solver_caches_of_pass(serial) > 0,
+                "the pass solved no goal in a cache of its own"
+            );
+        }
+        drop(pass);
+        assert_eq!(
+            hir_ty::evict::solver_caches_of_pass(serial),
+            0,
+            "the goals the pass solved outlived it"
+        );
+    }
+    assert_eq!(blocks[0], blocks[1]);
+}

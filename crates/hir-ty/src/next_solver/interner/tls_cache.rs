@@ -72,6 +72,45 @@ struct Scope {
     nonce: Nonce,
     krate: Option<Crate>,
     regions: bool,
+    /// The pass whose database solved these goals (`base_db::Db::in_pass`: a unit's codegen,
+    /// its describes and every query they run, an arena's or the pass's), 0 for any other
+    /// database. A pass's scopes are retired when it drops ([`retire_pass`]): kept with the
+    /// crate's, the goals a codegen walk solved stayed until the build's end, the largest heap
+    /// left after the bodies optimized for codegen went with their pass (5.2 GiB in
+    /// `with_cached_task` and 1.7 in root goals 19 minutes into fifteen's cold build, bcold22).
+    /// Which scope a goal is cached in decides only who may take it again, never an answer: a
+    /// shared goal carries its reads, facts of arenas (an ask of a pass entry under a solver's
+    /// recorder goes to its arena), so an arena's entry that takes a goal from a pass's scope
+    /// lists what it read, as from a crate's.
+    pass: u64,
+}
+
+/// The scope of `krate`'s goals (with or without `regions`) solved through `db`: its pass's own
+/// where `db` is a pass's.
+#[inline]
+fn scope(db: &Db, krate: Option<Crate>, regions: bool) -> Scope {
+    let pass = db.pass().map_or(0, |pass| {
+        static RELEASE: std::sync::Once = std::sync::Once::new();
+        RELEASE.call_once(|| blaze_memo::Pass::on_drop(retire_pass));
+        pass.serial()
+    });
+    Scope { nonce: db.nonce(), krate, regions, pass }
+}
+
+/// Retires every scope pass `pass` filled: called as the pass drops, when no work of it runs.
+/// A task still holding one keeps it until it ends (the table's limbo).
+fn retire_pass(pass: u64) {
+    SHARED.retire(|scope| scope.pass == pass);
+}
+
+/// How many scopes the shared table holds of pass `pass` ([`blaze_memo::Pass::serial`]).
+pub(crate) fn scopes_of_pass(pass: u64) -> usize {
+    let _task = blaze_reclaim::enter();
+    SHARED
+        .generations
+        .iter()
+        .filter(|slot| SHARED.get(slot.load(Ordering::Acquire)).is_some_and(|it| it.key.pass == pass))
+        .count()
 }
 
 /// What a scope's goals were solved against: for a crate, its arena as this snapshot holds it
@@ -220,11 +259,11 @@ pub(super) fn shared<'db, R>(
     regions: bool,
     f: impl FnOnce(&GlobalCache<DbInterner<'db>>) -> R,
 ) -> R {
-    let (nonce, view) = (db.nonce(), view(db, krate));
+    let (scope, view) = (scope(db, krate, regions), view(db, krate));
     // Nested in the task the executor runs this in, so it writes nothing but a thread-local
     // count.
     let task = blaze_reclaim::enter();
-    f(unerase(&SHARED.of(&task, Scope { nonce, krate, regions }, view).search))
+    f(unerase(&SHARED.of(&task, scope, view).search))
 }
 
 /// Runs `f` on the global-goal table of `krate` (and `regions`) in `db`, as it is now.
@@ -235,9 +274,9 @@ pub(super) fn global_goals<R>(
     regions: bool,
     f: impl FnOnce(&crate::next_solver::global_goals::Goals) -> R,
 ) -> R {
-    let (nonce, view) = (db.nonce(), view(db, krate));
+    let (scope, view) = (scope(db, krate, regions), view(db, krate));
     let task = blaze_reclaim::enter();
-    f(&SHARED.of(&task, Scope { nonce, krate, regions }, view).goals)
+    f(&SHARED.of(&task, scope, view).goals)
 }
 
 /// A key of a [`Shared`] table.
@@ -1363,7 +1402,7 @@ mod tests {
         let krate = |bits| Crate::from_gid(Gid::for_test(bits));
         let (a, b) = (krate(1), krate(2));
         let (ours, theirs) = (Nonce::new(), Nonce::new());
-        let scope = |nonce, krate, regions| Scope { nonce, krate, regions };
+        let scope = |nonce, krate, regions| Scope { nonce, krate, regions, pass: 0 };
         let gone = [scope(ours, Some(a), false), scope(ours, Some(a), true)];
         let ours_kept =
             [scope(ours, Some(b), false), scope(ours, Some(b), true), scope(ours, None, false)];
