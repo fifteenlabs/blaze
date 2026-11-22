@@ -2,7 +2,7 @@
 
 use std::{
     ffi::{OsStr, OsString},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 #[expect(
@@ -82,7 +82,6 @@ fn unit(pkg: &str, target: Target, mode: Mode, deps: &[usize]) -> Unit {
 /// The directories of the builds these tests lower ([`super::portable::Places`]): the
 /// workspace at `/w`, its build directory in it, the daemon's own under `/s`.
 fn test_places() -> super::portable::Places {
-    use std::path::Path;
     super::portable::Places::new(
         "/w",
         "/w/target",
@@ -360,6 +359,33 @@ fn a_failed_script_says_what_cargo_says() {
         .expect("it logged an error");
     assert_eq!(report.flat(), "z-sys can't find zlib\n  `ZLIB_DIR` is not set\n  fix: nix develop");
     assert_eq!(report.rule.as_deref(), Some("llvm:pin"));
+}
+
+/// A script's `cargo` by name is blaze's, asking the daemon that runs the script: the tools
+/// first on `PATH` (once, ahead of the job's) and `BLAZE_HOME` the daemon's over the job's; a
+/// daemon of the default home changes `PATH` alone.
+#[test]
+fn a_scripts_cargo_by_name_is_blaze_asking_the_daemon_that_runs_it() {
+    let env = vec![
+        (OsString::from("BLAZE_HOME"), OsString::from("/elsewhere")),
+        (OsString::from("PATH"), OsString::from("/usr/bin:/state/tools:/bin")),
+        (OsString::from("ZED"), OsString::from("z")),
+    ];
+    let tools = Path::new("/state/tools");
+    let given = script::reaching_blaze(env.clone(), tools, Some(Path::new("/home"))).unwrap();
+    assert_eq!(
+        given,
+        [
+            (OsString::from("BLAZE_HOME"), OsString::from("/home")),
+            (OsString::from("PATH"), OsString::from("/state/tools:/usr/bin:/bin")),
+            (OsString::from("ZED"), OsString::from("z")),
+        ]
+    );
+    let default = script::reaching_blaze(env, tools, None).unwrap();
+    assert_eq!(default[0], (OsString::from("BLAZE_HOME"), OsString::from("/elsewhere")));
+    assert_eq!(default[1].1, OsString::from("/state/tools:/usr/bin:/bin"));
+    let bare = script::reaching_blaze(Vec::new(), tools, None).unwrap();
+    assert_eq!(bare, [(OsString::from("PATH"), OsString::from("/state/tools"))]);
 }
 
 #[test]

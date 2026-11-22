@@ -218,6 +218,7 @@ fn script_env(job: &Job, run: usize) -> Result<(bs::Unit, Vec<(OsString, OsStrin
         job.plan(run).map_err(|it| it.what)?,
         !outside(job, run),
     );
+    let env = reaching_blaze(env, &job.shared.tools, job.shared.home.as_deref())?;
     let vars = blaze_build_script::env(&unit, &env).map_err(|error| error.0)?.vars;
     Ok((unit, vars))
 }
@@ -500,6 +501,35 @@ pub(crate) fn inherited(
     env.sort_by(|a, b| a.0.cmp(b.0));
     env.dedup_by(|later, first| later.0 == first.0);
     env.into_iter().map(|(name, value)| (OsString::from(name), OsString::from(value))).collect()
+}
+
+/// `env` ([`inherited`]) with what reaches the daemon that runs the script: blaze's `tools`
+/// first on `PATH`, so a `cargo` (or `rustc`, `rustdoc`) that the script or a program it starts
+/// runs by name is blaze's stand-in, as `CARGO` and `RUSTC` already are; and the daemon's
+/// `home`, the `BLAZE_HOME` it was started with, so that `cargo` asks this daemon and not the
+/// default home's (none: the default is the daemon's too). A nested build (cubeb-sys' CMake
+/// runs `cargo build` of cubeb-coreaudio-rs for the staticlib it links) is then blaze's, served
+/// beside the build that runs the script, and no cargo or rustc runs (docs/no-rustc.md). Both
+/// are of the walk set ([`blaze_usercode::confine::WALK_NAMES`]), so a program started with an
+/// environment of the script's making (`Command::env`, as the `cmake` crate starts CMake) still
+/// has them. Sorted by name and each once, as `env` is.
+pub(crate) fn reaching_blaze(
+    mut env: Vec<(OsString, OsString)>,
+    tools: &Path,
+    home: Option<&Path>,
+) -> Result<Vec<(OsString, OsString)>, String> {
+    let had = env.iter().position(|it| it.0 == "PATH").map(|at| env.remove(at).1);
+    let dirs = std::iter::once(tools.to_path_buf())
+        .chain(had.iter().flat_map(std::env::split_paths).filter(|it| it != tools));
+    let path = std::env::join_paths(dirs)
+        .map_err(|error| format!("blaze's tools {} can't go on PATH: {error}", tools.display()))?;
+    env.push(("PATH".into(), path));
+    if let Some(home) = home {
+        env.retain(|it| it.0 != "BLAZE_HOME");
+        env.push(("BLAZE_HOME".into(), home.as_os_str().to_owned()));
+    }
+    env.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(env)
 }
 
 /// How a run ended, judged as cargo judges it.
@@ -1171,6 +1201,8 @@ fn prepare(job: &Job, run: usize) -> Result<Option<Start>, ApiError> {
     let unit = script_unit(&of, run)
         .map_err(|what| ApiError::new(what, Some(format!("the build script of unit {run}"))))?;
     let env = inherited(&job.input.config.invocation.env, job.plan(run)?, !outside(job, run));
+    let env = reaching_blaze(env, &job.shared.tools, job.shared.home.as_deref())
+        .map_err(|what| ApiError::new(what, Some(unit.package.descr())))?;
     let Some((_, code)) = program else {
         let disk = blaze_usercode::inputs::Disk::new(Vec::new(), &job.input.looks);
         return Ok(Some(Start { unit, env, disk, how: How::Inert, elided }));
@@ -1182,6 +1214,9 @@ fn prepare(job: &Job, run: usize) -> Result<Option<Start>, ApiError> {
         job.shared.launcher.clone(),
         job.shared.tools.clone(),
     ];
+    // The daemon's socket, which the sandbox lets a run connect to as one its read set names:
+    // what the script's `cargo` asks its nested build of ([`reaching_blaze`]).
+    read.extend(job.shared.socket.clone());
     // Each pinned native input it is given is read where it is laid out, and its digest is
     // part of the run's key ([`Place::pinned`]).
     let pinned: Vec<(String, String)> = given(&job.input.native, &unit)

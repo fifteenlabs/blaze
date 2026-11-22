@@ -694,6 +694,19 @@ fn a_build_script_asking_cc_whether_a_flag_is_supported_builds() {
     assert_eq!(case.ok(&["run"]), "asked\n");
 }
 
+/// A build script that runs `cargo build` by name, started with an environment of its making
+/// (`CARGO_TARGET_DIR` and `CARGO_BUILD_TARGET` set, the output read from
+/// `<dir>/<target>/release`), as cubeb-sys' CMake does for cubeb-coreaudio-rs: the `cargo` on
+/// its `PATH` was the machine's, which ran blaze's `rustc` stand-in for every crate, and the
+/// stand-in refused each ("blaze does not know rustc's `--json`"), so the script failed with
+/// 101. The `cargo` a script finds is blaze's, asking the daemon that runs the script, and
+/// `BLAZE_HOME` reaches it through the script's `Command::env`.
+#[test]
+fn a_build_script_running_a_nested_cargo_build_runs_its_program() {
+    let case = Case::new("a_build_script_running_a_nested_cargo_build_runs_its_program");
+    assert_eq!(case.ok(&["run"]), "42\n");
+}
+
 /// A crate both a build script and the program depend on, lowered alike (indexmap's
 /// `equivalent`, a build-dependency too): blaze-lower makes one front-end crate of the two
 /// units, and the code generator took the crate for build-time code in the program's build, so

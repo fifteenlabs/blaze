@@ -125,8 +125,16 @@ pub(crate) struct Shared {
     pub(crate) state: PathBuf,
     pub(crate) launcher: PathBuf,
     /// The directory of blaze's stand-ins for the tools cargo names to a build script:
-    /// `rustc` and `rustdoc`, each blaze's own executable under that name.
+    /// `cargo`, `rustc` and `rustdoc`, each blaze's own executable under that name. First on
+    /// a script's `PATH` ([`script::reaching_blaze`]).
     pub(crate) tools: PathBuf,
+    /// The daemon's socket, which a build script's `cargo` asks a nested build of; none for
+    /// the one-shot build, which no other process reaches.
+    pub(crate) socket: Option<PathBuf>,
+    /// The `BLAZE_HOME` the daemon was started with, which names its socket: what a build
+    /// script's `cargo` is given to find this daemon ([`script::reaching_blaze`]). None when
+    /// the daemon's home is the default, which that `cargo` finds the same way.
+    pub(crate) home: Option<PathBuf>,
     /// blaze's sources directory ([`blaze_manifest::home::sources`]): a root of every
     /// build's places ([`portable::Places`]), so a registry crate's keys and front-end
     /// records do not say which home fetched it.
@@ -156,6 +164,9 @@ impl Real {
             launcher: paths.launcher.clone(),
             tools,
             // clone: once a daemon
+            socket: paths.socket.clone(),
+            home: std::env::var_os("BLAZE_HOME").filter(|it| !it.is_empty()).map(PathBuf::from),
+            // clone: once a daemon
             sources: sources.clone(),
             memos: memo::Memos::new(),
             host_cpu: hir_ty_codegen::host_cpu().map(|(name, features)| {
@@ -180,12 +191,14 @@ impl Real {
     }
 }
 
-/// blaze's executable linked as `rustc` and `rustdoc` in `dir`: what a build script is given as
-/// `RUSTC` and `RUSTDOC`, so a probe of them (`autocfg`, `version_check`) is answered by blaze
-/// and no rustc runs (docs/no-rustc.md).
+/// blaze's executable linked as `cargo`, `rustc` and `rustdoc` in `dir`: what a build script is
+/// given as `RUSTC` and `RUSTDOC`, so a probe of them (`autocfg`, `version_check`) is answered
+/// by blaze and no rustc runs (docs/no-rustc.md); and, `dir` first on its `PATH`, the `cargo`
+/// a script or a program it starts runs by name (cubeb-sys' CMake runs `cargo build` of its
+/// Rust backend), which is blaze's cargo asking this daemon for the build, as `$CARGO` is.
 fn stand_ins(dir: &std::path::Path, launcher: &std::path::Path) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
-    for name in ["rustc", "rustdoc"] {
+    for name in ["cargo", "rustc", "rustdoc"] {
         let at = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
         match std::fs::read_link(&at) {
             Ok(to) if to == launcher => continue,
