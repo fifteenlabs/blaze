@@ -3773,6 +3773,116 @@ mod tests {
         assert!(moved > 0, "in 200 rounds the job never resumed on the other worker");
     }
 
+    /// What one job's pins of a shared map entered as: whether it resumed on another worker, and
+    /// the seize thread of its pin after the wait beside the one a call of its own reads there.
+    struct Pins {
+        resumed_elsewhere: bool,
+        before: usize,
+        after: usize,
+        here: usize,
+    }
+
+    /// The seize thread a pin of `map` enters as, read in a call of its own.
+    #[inline(never)]
+    fn seize_thread_here(map: &blaze_hash::SharedMap<u32, u32>) -> usize {
+        use papaya::Guard as _;
+        map.guard().thread_id()
+    }
+
+    /// One function, so the compiler may keep seize's `THREAD` address from its first pin to its
+    /// second, across the wait between them, as it did in the codegen walk's `par::map` closure.
+    #[inline(never)]
+    fn pin_wait_pin(
+        map: &blaze_hash::SharedMap<u32, u32>,
+        flights: &Flights<u32>,
+        at: Key,
+        round: u32,
+        waiting: &AtomicUsize,
+    ) -> Pins {
+        use papaya::Guard as _;
+        let thread = super::this_thread();
+        let before = {
+            let guard = map.guard();
+            map.insert(round, round, &guard);
+            guard.thread_id()
+        };
+        waiting.store(1, Ordering::SeqCst);
+        assert_eq!(flights.get_or_run(at, || panic!("the client runs the key")), Ok(round));
+        let after = {
+            let guard = map.guard();
+            map.remove(&round, &guard);
+            guard.thread_id()
+        };
+        let resumed_elsewhere = super::this_thread() != thread;
+        Pins { resumed_elsewhere, before, after, here: seize_thread_here(map) }
+    }
+
+    /// The papaya panic of the cold Fifteen build bcold9 (2026-11-22): `Option::unwrap()` on
+    /// `None` at papaya 0.2.5 `raw/mod.rs:2008`, a table's `next` read null right after it was
+    /// set, in `blaze_codegen::flight::Flights`'s `running` map, then a SIGSEGV. seize's
+    /// `Thread::current`, inlined through every `pin()`, read the thread-local `THREAD` at an
+    /// address the codegen walk's closure took once at its entry and kept across its waits, so a
+    /// job resumed on another worker entered its guards as the worker it left, counting in that
+    /// worker's reservation (a `Cell`) while the worker counted in it too; a lost count let a
+    /// table it read be reclaimed under it. Here a job pins a map, waits until it may resume on
+    /// the other worker, and pins again in the same function, in rounds until it moved: each pin
+    /// enters as the thread it runs on (vendor/seize/SOURCE.md).
+    #[test]
+    fn a_job_resumed_on_another_worker_pins_a_shared_map_as_that_worker() {
+        let pool = Pool::new(&Topology::flat(2), false).unwrap();
+        let flights = Arc::new(Flights::<u32>::new());
+        let map = Arc::new(blaze_hash::SharedMap::<u32, u32>::default());
+        let mut moved = 0;
+        for round in 0..200u32 {
+            if moved >= 3 {
+                break;
+            }
+            let at = key(5_000 + round);
+            let (tx, rx) = unbounded::<std::thread::Result<Pins>>();
+            let waiting = Arc::new(AtomicUsize::new(0));
+            let held = flights.get_or_run(at, || {
+                {
+                    let (flights, waiting, map) =
+                        (Arc::clone(&flights), Arc::clone(&waiting), Arc::clone(&map));
+                    pool.submit(
+                        None,
+                        move || pin_wait_pin(&map, &flights, at, round, &waiting),
+                        move |it| _ = tx.send(it),
+                    );
+                }
+                until("the job to park", || {
+                    waiting.load(Ordering::SeqCst) == 1
+                        && pool.shared.parked.load(Ordering::SeqCst) == 1
+                });
+                // Both workers busy a while, so the parked job may resume on either.
+                for _ in 0..2 {
+                    pool.submit(
+                        None,
+                        || crate::spin::busy(Duration::from_millis(5)),
+                        |it| it.unwrap(),
+                    );
+                }
+                crate::spin::busy(Duration::from_millis(2));
+                Ok(round)
+            });
+            assert_eq!(held, Ok(round));
+            let got = rx.recv_timeout(LONG).expect("the job ends");
+            let pins = got.unwrap_or_else(|panic| panic!("round {round}: {}", message(&*panic)));
+            assert_eq!(
+                pins.after, pins.here,
+                "round {round}: the pin after the wait entered as seize thread {} on a worker whose \
+                 own is {} (the one before the wait was {}; resumed elsewhere: {})",
+                pins.after, pins.here, pins.before, pins.resumed_elsewhere
+            );
+            if pins.resumed_elsewhere {
+                assert_ne!(pins.before, pins.after, "round {round}: two workers, one seize thread");
+                moved += 1;
+            }
+        }
+        assert!(moved > 0, "in 200 rounds the job never resumed on the other worker");
+        assert!(map.pin().is_empty(), "each round's entry removed");
+    }
+
     /// The other half of checkpoint 36's stall: a job whose start panicked (its cell's give-back,
     /// pool.rs:247, on a worker whose caches were left borrowed) was dropped unrun, so its `done`
     /// never ran and the unit waiting on it waited for good. Here a job leaves its worker's caches

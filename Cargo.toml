@@ -47,6 +47,9 @@ exclude = [
     # Patched below with a ticket's bytes; its tests and benches need dev-dependencies blaze has
     # no use for (vendor/rustls/SOURCE.md).
     "vendor/rustls",
+    # Patched below; its tests and benches need dev-dependencies blaze has no use for
+    # (vendor/seize/SOURCE.md).
+    "vendor/seize",
 ]
 resolver = "2"
 
@@ -490,6 +493,9 @@ ra-ap-rustc_pattern_analysis = { path = "vendor/ra-ap-rustc_pattern_analysis" }
 # 0.23.46 plus a TLS 1.3 client ticket as bytes, so a process resumes (and sends 0-RTT) with a
 # ticket an earlier one got: the remote cache's HTTP/3 reads (vendor/rustls/SOURCE.md).
 rustls = { path = "vendor/rustls" }
+# 0.5.1 with `Thread::current` never inlined, so a fiber that pins a papaya map after it resumed on
+# another worker enters that worker's thread, not the one it left (vendor/seize/SOURCE.md).
+seize = { path = "vendor/seize" }
 
 [workspace.dependencies]
 # local crates

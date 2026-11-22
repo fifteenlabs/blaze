@@ -49,6 +49,9 @@ blaze-alloc-count.workspace = true
 blaze-ids.workspace = true
 blaze-sim.workspace = true
 expect-test.workspace = true
+# `Guard::thread_id`, the seize thread a pin of a `blaze_hash::SharedMap` entered as (pool.rs's
+# `a_job_resumed_on_another_worker_pins_a_shared_map_as_that_worker`).
+papaya.workspace = true
 
 # `Flights` under contention: N threads' keys spread over 128 shards, in one shard, and on one
 # key, in ns per operation.
