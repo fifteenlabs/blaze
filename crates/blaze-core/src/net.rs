@@ -61,15 +61,29 @@ impl Listener {
         }
     }
 
-    pub(crate) fn accept(&self) -> io::Result<Socket> {
-        match self {
-            Listener::Unix { listener, .. } => Ok(Socket::Unix(listener.accept()?.0)),
-            Listener::Tcp(listener) => {
-                let (stream, _) = listener.accept()?;
-                stream.set_nodelay(true)?;
-                Ok(Socket::Tcp(stream))
-            }
-        }
+    /// The next connection waiting, made ready by `ready`. `Ok(None)` is a connection that
+    /// came and went, dropped: its accept was aborted, or its socket refused being made ready,
+    /// as one whose peer hung up before its accept does on macOS (`EINVAL` on any option set).
+    /// Either is that connection's alone and costs the listen nothing. `Err` is the listener's
+    /// own: `WouldBlock` where none waits, `Interrupted`, or a failure of the listen.
+    pub(crate) fn accept(
+        &self,
+        ready: impl FnOnce(&Socket) -> io::Result<()>,
+    ) -> io::Result<Option<Socket>> {
+        let accepted = match self {
+            Listener::Unix { listener, .. } => listener.accept().map(|(it, _)| Socket::Unix(it)),
+            Listener::Tcp(listener) => listener.accept().map(|(it, _)| Socket::Tcp(it)),
+        };
+        let socket = match accepted {
+            Ok(socket) => socket,
+            Err(error) if error.kind() == io::ErrorKind::ConnectionAborted => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let nodelay = match &socket {
+            Socket::Tcp(stream) => stream.set_nodelay(true),
+            Socket::Unix(_) => Ok(()),
+        };
+        Ok(nodelay.and_then(|()| ready(&socket)).is_ok().then_some(socket))
     }
 }
 

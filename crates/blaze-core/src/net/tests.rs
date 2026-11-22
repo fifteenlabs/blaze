@@ -36,7 +36,7 @@ fn an_inherited_socket_bound_at_its_name_is_listened_on_through_a_copy() {
     let flags = unsafe { libc::fcntl(listener.fd(), libc::F_GETFD) };
     assert_ne!(flags & libc::FD_CLOEXEC, 0, "the copy is close-on-exec");
     let _client = UnixStream::connect(&socket).unwrap();
-    assert!(listener.accept().is_ok());
+    assert!(listener.accept(|_| Ok(())).unwrap().is_some());
     drop(listener);
     assert!(socket.exists(), "the manager's file is never removed");
     assert!(UnixStream::connect(&socket).is_ok(), "the passed descriptor stays open");
