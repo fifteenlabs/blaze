@@ -14,12 +14,15 @@
 //! written (docs/v2/plan/design/concurrency.md). Only the setters of [`Files`](crate::Files)
 //! write it, in an edit.
 //!
-//! The inputs (the singleton and its 64 buckets) are the session arena's, made with it
-//! ([`Named::make`]); a setter whose paths moved a bucket marks the session
-//! ([`Named::publish`]), whose arena is then made again. Cost (rule 67): a path named is a
-//! table insert and an `O(1)` sum; a bucket that moved drops the session arena, where the floor
-//! is its readers alone, said plainly: a new path is rare next to an edit of a file's text,
-//! which moves no bucket.
+//! The inputs (the handles and their 64 buckets) are an open arena's of their own
+//! (`world::NAMED_ARENA`), borrowing only the session, made with it ([`Named::make`]); the
+//! handles' input is kept in the snapshot's table (`Table::named_input`), as the crate list's
+//! is. A setter whose paths moved a bucket marks that arena ([`Named::publish`]), which is then
+//! made again. Cost (rule 67): a path named is a table insert and an `O(1)` sum; a bucket that
+//! moved drops the named arena and so the runs that read a bucket (each borrowed it) and their
+//! borrowers, the floor's grain being the bucket's arena. While the buckets were the session's,
+//! a bucket that moved dropped every arena: in a cold build each build script's `OUT_DIR`,
+//! named as its script ended, made the whole front end again.
 //!
 //! The table is shared by every snapshot and written in place: a reader of an older snapshot
 //! that looks a path up sees the file the newest setter gave it, and the bucket its snapshot
@@ -54,9 +57,10 @@ pub(crate) const BUCKETS: usize = 64;
 /// changes it, so a lookup that found the path's old file out of its root runs again.
 pub const NAMED_PATHS_DOMAIN: &str = "blaze v2 named paths bucket 2";
 
-/// The index's handles, made with the session arena: what it holds is in its buckets' content
-/// IDs.
-#[blaze_memo::input(singleton, debug)]
+/// The index's handles, made with the named arena (`world::NAMED_ARENA`), kept in the
+/// snapshot's table: what it holds is in its buckets' content IDs. Not a singleton, which the
+/// engine keeps in the session arena alone.
+#[blaze_memo::input(debug)]
 pub(crate) struct NamedPaths {
     #[returns(ref)]
     table: PathTable,
@@ -222,7 +226,7 @@ impl Named {
     }
 
     /// Brings the content IDs of the buckets that gained paths or had one move up to date, and
-    /// says whether any did: then the session's inputs are to be made again ([`Named::make`]).
+    /// says whether any did: then the named arena's inputs are to be made again ([`Named::make`]).
     /// Called by every setter that sets a source root's files, after it has.
     pub(crate) fn publish(&mut self, frame: &Frame) -> bool {
         if self.pending.is_empty() && self.moved == 0 {
@@ -251,9 +255,9 @@ impl Named {
         dirty != 0
     }
 
-    /// Makes the index's inputs in the session arena being made: each bucket with its content
-    /// ID, and the singleton that names them and the table.
-    pub(crate) fn make(&self, inputs: &Inputs<'_>) {
+    /// Makes the index's inputs in the named arena being made: each bucket with its content
+    /// ID, and the input that names them and the table, whose handle it returns.
+    pub(crate) fn make(&self, inputs: &Inputs<'_>) -> NamedPaths {
         let mut buckets = Vec::with_capacity_in(BUCKETS, Global);
         buckets.extend((0..BUCKETS).map(|bucket| {
             let content = self.content(bucket);
@@ -267,7 +271,7 @@ impl Named {
         // digest is of its domain alone.
         let fact = facts::singleton(NAMED_PATHS_DOMAIN, InputId(ContentId::of(NAMED_PATHS_DOMAIN, b"")));
         let table = PathTable(Arc::clone(&self.table));
-        NamedPaths::set(inputs, fact, table, buckets.into_boxed_slice());
+        NamedPaths::new(inputs, fact, table, buckets.into_boxed_slice())
     }
 }
 
@@ -275,7 +279,7 @@ impl Named {
 /// caller reads that file's source root and keeps the file only if the root still names it
 /// there, which is the read a hit reruns on.
 pub(crate) fn lookup(db: &Db, path: &VfsPath) -> Option<FileId> {
-    let named = NamedPaths::try_get(db)?;
+    let named = db.snap().table.named_input?;
     // The read a miss reruns on.
     let _ = named.buckets(db)[bucket_of(path)].content(db);
     let table = &named.table(db).0;

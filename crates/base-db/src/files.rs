@@ -1463,7 +1463,7 @@ impl Files {
     pub(crate) fn has_marks(&self) -> bool {
         let writer = self.lock();
         let marks = &writer.marks;
-        !(marks.files.is_empty() && marks.roots.is_empty() && !marks.session && marks.included.is_empty())
+        !(marks.files.is_empty() && marks.roots.is_empty() && !marks.session && !marks.named && marks.included.is_empty())
     }
 
     /// The source root `file` is in, when that root is set.
@@ -1585,9 +1585,10 @@ impl Files {
         }
     }
 
-    /// Makes the session arena's inputs of the files: the named paths ([`crate::named`]).
-    pub(crate) fn make_session(&self, inputs: &Inputs<'_>) {
-        self.lock().named.make(inputs);
+    /// Makes the named paths' arena's inputs ([`crate::named`], `world::NAMED_ARENA`): the
+    /// handle the snapshot's table keeps.
+    pub(crate) fn make_named(&self, inputs: &Inputs<'_>) -> crate::named::NamedPaths {
+        self.lock().named.make(inputs)
     }
 
     /// The crates that read the included row `row`: whose arenas a read that moved drops.
@@ -1786,7 +1787,7 @@ impl Files {
             );
             self.drop_orphan_aliases(&mut writer, orphans, |_| {});
             if writer.named.publish(frame) {
-                writer.marks.session = true;
+                writer.marks.named = true;
             }
         })
     }

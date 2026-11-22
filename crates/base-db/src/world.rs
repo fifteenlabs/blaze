@@ -11,12 +11,13 @@
 //! and rebuilds those arenas' table rows.
 //!
 //! Arenas: index 0 is the session arena (settings, process environment, library and local
-//! roots, named paths, the session's makers, and the files of no source root); index 1
+//! roots, the session's makers, and the files of no source root); index 1
 //! ([`LIST_ARENA`]) is the crate list's, an open arena borrowing only the session whose one
 //! input ([`AllCrates`], an ordinary input whose handle the table keeps in
 //! `Table::list_input`, not a singleton, which the engine keeps in the session alone) holds
 //! the list's digest ([`List`]: of each listed crate's item key and root path, not of its
-//! content ID); indices `FIRST_ROOT..FIRST_ROOT + roots` are the source roots' (each root's
+//! content ID); index 2 ([`NAMED_ARENA`]) is the named paths' ([`crate::named`]), open and
+//! borrowing only the session in the same way, its handle in `Table::named_input`; indices `FIRST_ROOT..FIRST_ROOT + roots` are the source roots' (each root's
 //! files in an open arena of its own, by root id, [`Layout`]); then a crate's index is
 //! `FIRST_ROOT + roots +` its place in [`Crates::order`], every crate after the crates it
 //! depends on. Each crate arena borrows its dependencies, the session and its root file's
@@ -60,6 +61,7 @@ use crate::{
     CrateWorkspaceData, CratesIdMap, Env, ExtraCrateData, Files, Given, LibraryRoots,
     GivenFile, LocalRoots, ProcessEnv, RawFile, SourceRootId, VfsFileRoot, VfsPath, VfsRoot, VfsText,
     content::InputId,
+    named::NamedPaths,
     input::{CrateData, Dependency},
     settings::FrontSettingsData,
 };
@@ -153,8 +155,10 @@ pub(crate) struct FileMarks {
     pub(crate) files: Vec<FileId, Global>,
     /// Source roots whose set of files or content moved, and each root a file left.
     pub(crate) roots: Vec<SourceRootId, Global>,
-    /// A session datum of the files moved: a named-path bucket, an included file's source.
+    /// A session datum of the files moved: an included file's source.
     pub(crate) session: bool,
+    /// A named-path bucket moved ([`crate::named`], [`NAMED_ARENA`]).
+    pub(crate) named: bool,
     /// Rows of files read outside the VFS whose read moved.
     pub(crate) included: Vec<u32, Global>,
 }
@@ -165,6 +169,7 @@ impl FileMarks {
         self.files.clear();
         self.roots.clear();
         self.session = false;
+        self.named = false;
         self.included.clear();
     }
 
@@ -174,6 +179,7 @@ impl FileMarks {
         self.files.extend_from_slice(&other.files);
         self.roots.extend_from_slice(&other.roots);
         self.session = other.session;
+        self.named = other.named;
         self.included.extend_from_slice(&other.included);
     }
 }
@@ -1252,6 +1258,11 @@ pub enum Plant {
     /// A moved crate list marks the session arena, not the list's own ([`LIST_ARENA`]): what
     /// a commit did while the list was a singleton of the session, which every arena borrows.
     ListMarksSession,
+    /// A moved named-path bucket marks the session arena, not the named paths' own
+    /// ([`NAMED_ARENA`]): what a commit did while the named paths were singletons of the
+    /// session, so each source root that named a new path (a build script's `OUT_DIR`, set as
+    /// its script ran) dropped every arena of the build.
+    NamedMarksSession,
     /// An arena whose seal moved is carried with the seal it was made with, not made again:
     /// what a commit did before seals were compared ([`Cause::Sealed`]).
     SealCarried,
@@ -1431,6 +1442,9 @@ pub(crate) struct Table {
     /// The crate list's input in [`LIST_ARENA`] ([`crate::list_input`]), carried with that
     /// arena; `None` before the first session.
     pub(crate) list_input: Option<AllCrates>,
+    /// The named paths' input in [`NAMED_ARENA`] ([`crate::named::lookup`]), carried with that
+    /// arena; `None` before the first session.
+    pub(crate) named_input: Option<NamedPaths>,
     /// Each crate's other `OUT_DIR`s, as its arena was made with them ([`out_dirs_of`]).
     pub(crate) out_dirs: OutDirs,
     /// Each crate's located gifts ([`crate::Edit::give_located`]), by key index: its kind, the
@@ -1495,8 +1509,9 @@ impl Table {
     /// Puts `rows`, made for the arenas a commit made again, in the table, whose rows of those
     /// arenas are cleared: nothing here fails, so a commit applies its rows whole or not at all.
     fn apply(&mut self, rows: Rows) {
-        // The list's input is put by `commit`, which knows whether its arena was carried.
-        let Rows { texts, raws, given, file_roots, roots, crates, arena_files, arena_roots, list: _ } =
+        // The list's and the named paths' inputs are put by `commit`, which knows whether
+        // their arenas were carried.
+        let Rows { texts, raws, given, file_roots, roots, crates, arena_files, arena_roots, list: _, named: _ } =
             rows;
         for (file, text) in texts {
             put(&mut self.texts, file.index() as usize, Some(text));
@@ -1552,6 +1567,8 @@ pub(crate) struct Rows {
     arena_roots: Vec<(u32, SourceRootId), Global>,
     /// The crate list's input, where this commit made the list's arena ([`LIST_ARENA`]).
     list: Option<AllCrates>,
+    /// The named paths' input, where this commit made their arena ([`NAMED_ARENA`]).
+    named: Option<NamedPaths>,
 }
 
 impl Rows {
@@ -1594,7 +1611,7 @@ impl Placed<'_> {
 }
 
 /// Where everything goes in a snapshot: the session at index 0, the crate list at
-/// [`LIST_ARENA`], then each source root's files in an open arena of their own (indices
+/// [`LIST_ARENA`], the named paths at [`NAMED_ARENA`], then each source root's files in an open arena of their own (indices
 /// `FIRST_ROOT..FIRST_ROOT + roots`, by root id), then each crate's arena in the graph's order.
 ///
 /// Why the list has an open arena of its own: what moves it (a crate added, taken out or
@@ -1606,6 +1623,15 @@ impl Placed<'_> {
 /// and the second `hi` crate added, dropped all 32 arenas). No crate declares it: a crate's
 /// own lookups that find their crate read that crate ([`crate::listed_by_prefix`]), and its
 /// root's other `OUT_DIR`s are a field of its own ([`crate::other_out_dirs`]).
+///
+/// Why the named paths have an open arena of their own, for the same reason: a bucket moves
+/// whenever a source root names a new path, which in a cold build is every build script's
+/// `OUT_DIR` set as its script ends, and it is read only by a lookup of a path outside the
+/// anchor's root ([`crate::named::lookup`]: `include!` of an `OUT_DIR` file, a `#[path]`
+/// module across packages). Each run that reads a bucket borrows the arena, so a moved bucket
+/// drops those readers and their borrowers, where it dropped every arena while the buckets
+/// were the session's (a cold build of a large workspace made its whole front end again some
+/// twenty times, holding the old one while readers finished, and doubled its memory).
 ///
 /// Why a root's files have an arena of their own, below every crate's: a crate reads files of
 /// another source root (a `#[path]` module into another package's directory) that it is found
@@ -1692,8 +1718,11 @@ impl Layout {
 /// The index of the crate list's open arena ([`Layout`]): [`AllCrates`] alone.
 pub(crate) const LIST_ARENA: u32 = 1;
 
+/// The index of the named paths' open arena ([`Layout`]): [`NamedPaths`] and its buckets.
+pub(crate) const NAMED_ARENA: u32 = 2;
+
 /// The index of the first source root's arena ([`Layout`]).
-const FIRST_ROOT: u32 = 2;
+const FIRST_ROOT: u32 = 3;
 
 /// What [`commit`] did.
 pub(crate) struct Made {
@@ -1771,6 +1800,8 @@ pub(crate) enum Who {
     Session,
     /// The crate list's arena ([`LIST_ARENA`]).
     List,
+    /// The named paths' arena ([`NAMED_ARENA`]).
+    Named,
     Root(SourceRootId),
     Crate(CrateKey),
     /// No crate or root is at this index in either snapshot.
@@ -1787,6 +1818,8 @@ pub(crate) enum Cause {
     List,
     /// A file of no source root, or the session's own file data, was written.
     SessionFiles,
+    /// A named-path bucket moved: a source root named a new path, or gave one another file.
+    NamedPaths,
     /// The crate's own entry was written, or its content ID moved with a dependency's.
     Crate(CrateKey, CrateWrite),
     /// Another crate or root (or none) is at this index than the old snapshot had.
@@ -1974,6 +2007,10 @@ fn marked(
     if marks.session {
         mark(&mut marked, Some(0), Cause::SessionFiles);
     }
+    if marks.named {
+        let at = if world.plant == Plant::NamedMarksSession { 0 } else { NAMED_ARENA };
+        mark(&mut marked, Some(at), Cause::NamedPaths);
+    }
     for &key in &world.crates.dirty {
         let cause = Cause::Crate(key, writes.crates.get(&key).copied().unwrap_or(CrateWrite::Unlogged));
         mark(&mut marked, old_index(key), cause);
@@ -2051,6 +2088,8 @@ fn marks_of(marked: &Marked, layout: &Layout, old: &Table) -> Vec<Mark, Global> 
             Who::Session
         } else if index == LIST_ARENA {
             Who::List
+        } else if index == NAMED_ARENA {
+            Who::Named
         } else if let Some(Some(key)) = layout.at.get(at) {
             Who::Crate(*key)
         } else if let Some(&root) = layout.owned.get(at).and_then(|it| it.first()) {
@@ -2088,6 +2127,7 @@ pub(crate) fn describe(
         match it.who {
             Who::Session => out.write_all(b"session")?,
             Who::List => out.write_all(b"crate list")?,
+            Who::Named => out.write_all(b"named paths")?,
             Who::Root(root) => write!(out, "root {}", root.0)?,
             Who::Crate(key) => write_crate(world, key, out)?,
             Who::Empty => out.write_all(b"empty")?,
@@ -2134,6 +2174,7 @@ fn write_cause(world: &World, cause: Cause, out: &mut dyn std::io::Write) -> std
         Cause::Session(SessionWrite::Unlogged) => out.write_all(b"session moved"),
         Cause::List => out.write_all(b"the crate list moved"),
         Cause::SessionFiles => out.write_all(b"a session file written"),
+        Cause::NamedPaths => out.write_all(b"a named path moved"),
         Cause::Crate(key, write) => {
             write_crate(world, key, out)?;
             match write {
@@ -2368,6 +2409,7 @@ pub(crate) fn commit(
     table.at_index.resize(layout.at.len(), None);
     table.sealed.clone_from(&layout.sealed);
     let made_list = rows.list;
+    let made_named = rows.named;
     table.apply(rows);
     table.all = all;
     table.root_crates = root_crates;
@@ -2383,6 +2425,11 @@ pub(crate) fn commit(
         // The arena was made in this commit, and with it its one input.
         table.list_input = Some(made_list.unwrap_or_else(|| {
             panic!("base-db: the crate list's arena ({LIST_ARENA}) was made, and no crate-list input with it")
+        }));
+    }
+    if !carried_at.get(NAMED_ARENA as usize).copied().unwrap_or(false) {
+        table.named_input = Some(made_named.unwrap_or_else(|| {
+            panic!("base-db: the named paths' arena ({NAMED_ARENA}) was made, and no named-paths input with it")
         }));
     }
     table.out_dirs = out_dirs;
@@ -2441,6 +2488,16 @@ fn remake(
         const LIST: &str = "blaze v2 crate list 1";
         let list = InputId(list);
         rows.list = Some(AllCrates::new(&inputs, facts::singleton(LIST, list), list));
+        return;
+    }
+    if index == NAMED_ARENA {
+        // The named paths: open to every key, borrowing only the session ([`Layout`]); never
+        // sealed, as a sealed crate's `include!` of another root's file reads them.
+        let session = builder.id(0).expect("the session arena is made first");
+        let inputs = builder.arena(NAMED_ARENA, Tag::Query);
+        inputs.borrows(session);
+        inputs.open();
+        rows.named = Some(files.make_named(&inputs));
         return;
     }
     if index == 0 {
@@ -2546,7 +2603,8 @@ fn make_given(builder: &Builder, index: u32, makers: &[Maker]) {
     run_makers(makers, builder, &builder.inputs(id));
 }
 
-/// The session arena's singletons. The crate list is the list arena's ([`LIST_ARENA`]).
+/// The session arena's singletons. The crate list is the list arena's ([`LIST_ARENA`]), the
+/// named paths the named arena's ([`NAMED_ARENA`]).
 fn make_session(world: &World, files: &Files, inputs: &Inputs<'_>) {
     let session = &world.session;
     let roots_content = |domain: &'static str, roots: &blaze_hash::HashSet<SourceRootId, Global>| {
@@ -2574,7 +2632,6 @@ fn make_session(world: &World, files: &Files, inputs: &Inputs<'_>) {
         ProcessEnv::set(inputs, facts::singleton(ENV, content), env.clone(), content);
     }
     session.settings.set_in(inputs);
-    files.make_session(inputs);
 }
 
 /// The fact of a file read outside the VFS ([`crate::IncludedFile`]): of its path, its digest

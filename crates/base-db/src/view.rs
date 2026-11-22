@@ -486,7 +486,7 @@ impl Files {
         self.drop_orphan_aliases(writer, gone, |alias| removed.push(alias));
         writer.write_root_contents(&changed_roots, frame);
         if writer.named.publish(frame) {
-            writer.marks.session = true;
+            writer.marks.named = true;
         }
 
         for &(_, id) in &plan.removed {
