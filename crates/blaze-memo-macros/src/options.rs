@@ -42,6 +42,10 @@ pub(crate) struct Options {
     /// its destructor runs when its arena drops. Debt against flat records, counted by
     /// blaze-memo's `owns` ratchet (`tests/owns.rs`, `owns.txt`).
     pub(crate) owns: Option<Ident>,
+    /// `#[tracked(pass)]`: asked by a pass over the snapshot (a database with
+    /// `blaze_memo::Database::pass`), the entry is kept in the pass's own table and dropped with
+    /// it, where the ask is the pass's own (`blaze_memo::Pass`).
+    pub(crate) pass: Option<Ident>,
     /// `mem_tag = <Tag variant>`: the `blaze_mem::Tag` of the task frame each run of the query is
     /// (`blaze_memo::plumbing::Query::TAG`); `Tag::Query` without it.
     pub(crate) mem_tag: Option<syn::Path>,
@@ -131,6 +135,10 @@ impl Options {
                     allowed(&[Site::TrackedFn, Site::Interned])?;
                     set(&mut options.owns, &name, name.clone())?; // clone: expansion time, an identifier
                 }
+                "pass" => {
+                    allowed(&[Site::TrackedFn])?;
+                    set(&mut options.pass, &name, name.clone())?; // clone: expansion time, an identifier
+                }
                 "no_lifetime" => {
                     return Err(syn::Error::new(
                         name.span(),
@@ -201,6 +209,20 @@ impl Options {
     fn check(&self, site: Site) -> syn::Result<()> {
         if site != Site::TrackedFn {
             return Ok(());
+        }
+        if let (Some(pass), Some(_)) = (&self.pass, &self.image) {
+            return Err(syn::Error::new(
+                pass.span(),
+                "`pass` and `image` exclude each other: an entry a pass keeps is dropped with it, \
+                 and an image's record names its entry's arena",
+            ));
+        }
+        if let (Some(pass), Some(_)) = (&self.pass, &self.cycle_initial) {
+            return Err(syn::Error::new(
+                pass.span(),
+                "`pass` takes `cycle_result` or no cycle option: a fixpoint's members may be homed \
+                 in arenas while its head is in a pass",
+            ));
         }
         if let (Some(cycle_fn), None) = (&self.cycle_fn, &self.cycle_initial) {
             return Err(syn::Error::new_spanned(

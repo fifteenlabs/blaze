@@ -260,3 +260,58 @@ fn the_compiled_stage_is_the_runtime_body_unless_more_is_asked() {
         }
     });
 }
+
+/// How many entries of the optimized body query the arenas of `db`'s snapshot hold.
+fn optimized_in_arenas(db: &TestDB) -> usize {
+    let memo = blaze_memo::Database::memo(db);
+    memo.arenas().map(|it| memo.entries(it, providers::optimized_mir_body_query::KIND_NAME)).sum()
+}
+
+/// The invariant: a body optimized for a pass over the snapshot (`Db::in_pass`, a unit's
+/// codegen) is the pass's own entry, freed with the pass: after the pass no arena holds it,
+/// and the arenas hold no more bytes than before it (a second pass, once the first warmed what
+/// optimizing reads of the arenas, leaves them as they were). Kept in the body's crate's arena,
+/// as every body optimized for codegen was until 2026-11-22, it stayed for the daemon's life:
+/// gigabytes a unit in a cold build of fifteen. The control: asked through the database
+/// itself, the body is its arena's entry, and the same body.
+#[test]
+fn a_body_optimized_for_a_pass_is_freed_with_the_pass() {
+    let fx = fixture::db(BODIES);
+    let _ = fx.only_file();
+    let db = fx.into_db();
+    let at = MirOptions::at(MirOptLevel::Release);
+    let pass = |db: &TestDB| -> (usize, usize) {
+        let pass = db.in_pass();
+        blaze_memo::attach(&pass, || {
+            let closes: InferBodyId<'_> = function(&pass, "closes").into();
+            let body = providers::optimized_mir_body_query(&pass, closes, at)
+                .expect("the optimized body of `closes`");
+            let kept = pass.pass().expect("a pass's database");
+            assert_eq!(
+                kept.entries(providers::optimized_mir_body_query::KIND_NAME),
+                1,
+                "the pass keeps the body it optimized"
+            );
+            (body.basic_blocks.len(), kept.held())
+        })
+    };
+    let (blocks, _) = pass(&db);
+    assert_eq!(optimized_in_arenas(&db), 0, "a body optimized for a pass is in an arena after it");
+    let held = blaze_memo::Database::memo(&db).held();
+    let (again, in_pass) = pass(&db);
+    assert_eq!(again, blocks, "the body optimized again by another pass is the same");
+    assert!(in_pass > 0, "the pass held what it computed");
+    assert_eq!(
+        blaze_memo::Database::memo(&db).held(),
+        held,
+        "the arenas grew by what a pass computed for itself"
+    );
+    assert_eq!(optimized_in_arenas(&db), 0);
+    blaze_memo::attach(&db, || {
+        let closes: InferBodyId<'_> = function(&db, "closes").into();
+        let body = providers::optimized_mir_body_query(&db, closes, at)
+            .expect("the optimized body of `closes`, through the database");
+        assert_eq!(body.basic_blocks.len(), blocks, "the pass's body is the database's");
+    });
+    assert_eq!(optimized_in_arenas(&db), 1, "the control: through the database, its arena's");
+}

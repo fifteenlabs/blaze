@@ -1166,7 +1166,13 @@ pub(crate) fn generate<'db>(
     // A cancelled job's build stops within a function: its caller posts it again.
     let build_time = build_time(job, unit);
     let image = links_image(makes, &policy);
-    let frontend = frontend(reader, mounted, build_time)
+    // The unit's codegen is one pass over the database ([`base_db::Db::in_pass`]): what its walk
+    // and its code alone ask (bodies optimized for code, each instance's walk, the bodies built
+    // in) is kept for the pass and freed as this returns, not for the daemon's life. Kept for
+    // every pass, a cold build of fifteen held gigabytes a unit that no later unit read.
+    let db = reader.db().in_pass();
+    let frontend = frontend_over(&db, reader.paths(), reader.spellings(), mounted, build_time)
+        .with_walks(reader.walks())
         .with_policy(&policy)
         .with_image(image)
         .with_stop(&job.input.cancelled);

@@ -538,6 +538,17 @@ fn innermost<'a>() -> Option<&'a Run> {
     unsafe { innermost_ptr().as_ref() }
 }
 
+/// Whether an ask made now is the pass's own (`pass` its table): no run on this task's stack
+/// (the pass's code), or a run of an entry homed in the pass. Under a run of an arena's entry,
+/// or a recorder's frame (whose reads a cache outside the memo may keep), an entry of the pass
+/// could be named by what outlives the pass, so the ask goes to its home ([`crate::Pass`]).
+pub(crate) fn in_pass(pass: &Slot) -> bool {
+    match innermost() {
+        None => true,
+        Some(run) => !run.is_recorder() && ptr::eq(run.slot, pass),
+    }
+}
+
 /// Notes that the innermost run reads arena `slot`: a borrow of it by the run's home.
 ///
 /// # Panics

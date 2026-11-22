@@ -92,6 +92,7 @@ pub mod testing;
 mod intern;
 mod keep;
 mod memo;
+mod pass;
 mod record;
 mod resident;
 mod task;
@@ -112,6 +113,7 @@ pub use input::{Input, input, input_fact, new_input, set_singleton, singleton, t
 pub use intern::{Interned, intern, interned};
 pub use keep::{keep, keep_iter, keep_owned, keep_slice, keep_str};
 pub use memo::{Builder, Config, Dead, Epoch, Inputs, Live, Memo, Next, NextRefused, Plant, Reads};
+pub use pass::Pass;
 pub use record::{
     AROUND_INPUTS, IMAGE_FACT, KindId, Read, Reader, Readers, RecorderOff, UNTRACKED, read, read_untracked,
     record, record_in, record_readers, unrecorded,
@@ -125,6 +127,12 @@ pub use task::register;
 /// `blaze_query::db::Database::storage` was reached before.
 pub trait Database: Send + Sync {
     fn memo(&self) -> &Memo;
+
+    /// The pass this database is asked for, if any: where the queries marked
+    /// `#[tracked(pass)]` keep what the pass computes ([`Pass`]). None by default.
+    fn pass(&self) -> Option<&Pass> {
+        None
+    }
 }
 
 /// How many bits of an [`ArenaId`] count its generation: the arena at one index is made
@@ -139,8 +147,12 @@ const GENERATION_MASK: u32 = (1 << GENERATION_BITS) - 1;
 /// ones, which is [`ArenaId`]'s niche.
 pub const MAX_GENERATION: u32 = GENERATION_MASK - 1;
 
-/// The most arena indices a session has: the index's bits.
-pub const MAX_ARENAS: u32 = 1 << (32 - GENERATION_BITS);
+/// How many indices an [`ArenaId`]'s bits hold.
+const INDICES: u32 = 1 << (32 - GENERATION_BITS);
+
+/// The most arena indices a session has: every index the bits hold but the last, which is a
+/// pass's table's ([`Pass`]), never an arena of a snapshot.
+pub const MAX_ARENAS: u32 = INDICES - 1;
 
 /// An arena of a session: its index (the driver's, a crate's surface or bodies, ordered so a
 /// crate comes after its dependencies) and the generation of its making.
@@ -207,7 +219,7 @@ impl ArenaId {
 
     pub(crate) const fn new(index: u32, generation: u32) -> ArenaId {
         assert!(generation <= MAX_GENERATION, "a generation past `MAX_GENERATION`");
-        assert!(index < MAX_ARENAS, "an arena index past `MAX_ARENAS`");
+        assert!(index < INDICES, "an arena index past the bits of one");
         match ArenaId::from_bits((index << GENERATION_BITS) | generation) {
             Some(id) => id,
             None => unreachable!(),
@@ -472,7 +484,7 @@ impl fmt::Display for Cancelled {
 #[doc(hidden)]
 pub mod plumbing {
     pub use crate::attach::{Bounded, attached_interned};
-    pub use crate::fetch::{Query, Recovery, fetch};
+    pub use crate::fetch::{Query, Recovery, fetch, fetch_pass};
     pub use crate::home::{Home, Homes};
     pub use crate::image::{Imaged, Stable, StableKey};
     pub use crate::input::{

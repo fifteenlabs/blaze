@@ -156,7 +156,7 @@ pub(crate) fn takes_world(
 
 /// Whether the body of `instance` as any of [`Build::WALKS_INLINED`] builds it calls a trait
 /// method through a `dyn`: what `Devirtualize` looks at.
-#[blaze_memo::tracked(owns)]
+#[blaze_memo::tracked(owns, pass)]
 pub(crate) fn has_sites(
     db: &Db,
     instance: Instance,

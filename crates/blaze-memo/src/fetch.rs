@@ -158,6 +158,63 @@ pub fn fetch<'db, Q: Query>(
         }
     };
     let slot = memo.slot(home_of(memo, &key));
+    fetch_in::<Q>(memo, slot, 0, key, run, recovery, image)
+}
+
+/// [`fetch`] of a query marked `#[tracked(pass)]`, asked through a database that may be in a
+/// pass (`pass`, [`crate::Database::pass`]): where the ask is the pass's own
+/// ([`task::in_pass`]), an entry its home arena holds already, else the pass's own, run in the
+/// pass and dropped with it. Any other ask is [`fetch`]'s.
+///
+/// # Panics
+///
+/// As [`fetch`]; and where the pass is of another snapshot than `memo`, or the query is a fact
+/// boundary (a [`crate::Read::Query`] row names an entry by its arena, which a pass is not).
+pub fn fetch_pass<'db, Q: Query>(
+    memo: &'db Memo,
+    pass: Option<&'db crate::Pass>,
+    key: Q::Key,
+    run: &dyn Fn() -> Q::Value,
+    recovery: &Recovery<'_, Q::Value>,
+) -> &'db Q::Value {
+    const {
+        if !Q::OWNS {
+            crate::plumbing::assert_no_drop::<Q::Value>()
+        }
+    };
+    let home = memo.slot(home_of(memo, &key));
+    let Some(pass) = pass.filter(|pass| task::in_pass(&pass.slot)) else {
+        return fetch_in::<Q>(memo, home, 0, key, run, recovery, None);
+    };
+    pass.check(memo);
+    assert!(
+        memo.reads() != crate::Reads::Kept || !memo.is_boundary(Q::KIND),
+        "{} is a fact boundary and kept in a pass: a boundary row names its entry by arena",
+        Q::KIND.name()
+    );
+    let hash = hash_of(Q::KIND, &key);
+    if let Some(head) = lookup::<Q::Key, Q::Value>(memo, home, Q::KIND, hash, &key) {
+        task::note_read_of(memo, home);
+        counts::hit();
+        task::replay(memo, home.id, head);
+        // SAFETY: an entry of `Q::KIND` is an `Entry<Q::Key, Q::Value>`.
+        return &unsafe { Entry::<Q::Key, Q::Value>::of(head) }.value;
+    }
+    fetch_in::<Q>(memo, &pass.slot, pass.serial(), key, run, recovery, None)
+}
+
+/// [`fetch`] of `key` in `slot`, its home arena or a pass's table (`pass` that pass's number, 0
+/// for an arena).
+#[allow(clippy::too_many_arguments)]
+fn fetch_in<'db, Q: Query>(
+    memo: &'db Memo,
+    slot: &'db Slot,
+    pass: u64,
+    key: Q::Key,
+    run: &dyn Fn() -> Q::Value,
+    recovery: &Recovery<'_, Q::Value>,
+    image: Option<&Imaged<Q::Key, Q::Value>>,
+) -> &'db Q::Value {
     task::note_read_of(memo, slot);
     let hash = hash_of(Q::KIND, &key);
     if let Some(head) = lookup::<Q::Key, Q::Value>(memo, slot, Q::KIND, hash, &key) {
@@ -185,7 +242,7 @@ pub fn fetch<'db, Q: Query>(
         // its flight still: its next round runs here, and no other task can be running it.
         return execute::<Q>(memo, slot, hash, &key, run, recovery, image).0;
     }
-    let flight = FlightKey::of(Q::KIND, slot.id, hash);
+    let flight = FlightKey::of(Q::KIND, slot.id, hash, pass);
     let named = |out: &mut dyn std::fmt::Write| {
         // SAFETY: `key_ptr` points at `key`, a `Q::Key`.
         unsafe { task::describe::<Q::Key>(Q::KIND, key_ptr, out) }
@@ -449,10 +506,12 @@ fn execute<'db, Q: Query>(
         }
         Settled::Final(value) => {
             let taken = taken.expect("a final value's reads are taken");
-            mark_borrows(memo, slot, key, &|out: &mut dyn std::fmt::Write| {
-                // SAFETY: `key` is a `Q::Key`.
-                unsafe { task::describe::<Q::Key>(Q::KIND, ptr::from_ref(key).cast(), out) }
-            });
+            if !slot.is_pass() {
+                mark_borrows(memo, slot, key, &|out: &mut dyn std::fmt::Write| {
+                    // SAFETY: `key` is a `Q::Key`.
+                    unsafe { task::describe::<Q::Key>(Q::KIND, ptr::from_ref(key).cast(), out) }
+                });
+            }
             let boundary = boundary_local(memo, slot, Q::KIND);
             let entry = with_local(slot, |local| -> *const Entry<Q::Key, Q::Value> {
                 let lists = Lists::in_arena(slot, local, &taken.reads, &taken.callees);
@@ -554,7 +613,9 @@ unsafe fn publish_member_placed<K: Copy + Eq + Home + Debug + 'static, V: 'stati
     let entry = unsafe { value.byte_sub(std::mem::offset_of!(Entry<K, V>, value)) }.cast::<Entry<K, V>>().cast_mut();
     // SAFETY: the caller's: `key` is a `K`.
     let key = unsafe { *key.cast::<K>() };
-    mark_borrows(memo, slot, &key, &|out: &mut dyn std::fmt::Write| task::write_key(out, kind, &key));
+    if !slot.is_pass() {
+        mark_borrows(memo, slot, &key, &|out: &mut dyn std::fmt::Write| task::write_key(out, kind, &key));
+    }
     let boundary = boundary_local(memo, slot, kind);
     if let Some((_, at)) = boundary {
         // SAFETY: the caller's: the entry is unpublished and nothing refers to its head; the
@@ -598,7 +659,9 @@ unsafe fn publish_member<K: Copy + Eq + Home + Debug + 'static, V: 'static>(
     let (key, value) = unsafe { (*key.cast::<K>(), ptr::read(value.cast::<V>())) };
     // A bitwise copy of a value that owns nothing to drop: the original in the arena is never
     // dropped, and both are immutable.
-    mark_borrows(memo, slot, &key, &|out: &mut dyn std::fmt::Write| task::write_key(out, kind, &key));
+    if !slot.is_pass() {
+        mark_borrows(memo, slot, &key, &|out: &mut dyn std::fmt::Write| task::write_key(out, kind, &key));
+    }
     let boundary = boundary_local(memo, slot, kind);
     let entry = with_local(slot, |local| -> *const Entry<K, V> {
         local.alloc(Entry {

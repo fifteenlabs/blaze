@@ -437,7 +437,7 @@ pub fn monomorphized_runtime_mir_body_for_coroutine_by_move_query<'db>(
 
 // Optimized MIR.
 
-#[blaze_memo::tracked(returns(as_ref), cycle_result = mir_loop2, owns, mem_tag = Mir)]
+#[blaze_memo::tracked(returns(as_ref), cycle_result = mir_loop2, owns, pass, mem_tag = Mir)]
 pub fn optimized_mir_body_query<'db>(
     db: &'db Db,
     def: InferBodyId<'db>,
@@ -446,7 +446,7 @@ pub fn optimized_mir_body_query<'db>(
     compute(db, MirOwner::Body(def), MirStage::Optimized(options))
 }
 
-#[blaze_memo::tracked(returns(as_ref), cycle_result = mir_loop2, owns, mem_tag = Mir)]
+#[blaze_memo::tracked(returns(as_ref), cycle_result = mir_loop2, owns, pass, mem_tag = Mir)]
 pub fn optimized_mir_body_for_closure_query<'db>(
     db: &'db Db,
     closure: InternedClosureId<'db>,
@@ -457,7 +457,7 @@ pub fn optimized_mir_body_for_closure_query<'db>(
 
 /// The body of an `async` block's `poll` with `options`: of the passes, only the UB checks run
 /// on a coroutine body.
-#[blaze_memo::tracked(returns(as_ref), cycle_result = mir_loop2, owns, mem_tag = Mir)]
+#[blaze_memo::tracked(returns(as_ref), cycle_result = mir_loop2, owns, pass, mem_tag = Mir)]
 pub fn optimized_mir_body_for_coroutine_query<'db>(
     db: &'db Db,
     coroutine: InternedCoroutineId<'db>,
@@ -466,7 +466,7 @@ pub fn optimized_mir_body_for_coroutine_query<'db>(
     compute(db, MirOwner::Coroutine(coroutine), MirStage::Optimized(options))
 }
 
-#[blaze_memo::tracked(returns(as_ref), cycle_result = mir_loop2, owns, mem_tag = Mir)]
+#[blaze_memo::tracked(returns(as_ref), cycle_result = mir_loop2, owns, pass, mem_tag = Mir)]
 pub fn optimized_mir_body_for_coroutine_by_move_query<'db>(
     db: &'db Db,
     coroutine: InternedCoroutineId<'db>,
@@ -475,7 +475,7 @@ pub fn optimized_mir_body_for_coroutine_by_move_query<'db>(
     compute(db, MirOwner::CoroutineByMove(coroutine), MirStage::Optimized(options))
 }
 
-#[blaze_memo::tracked(returns(as_ref), cycle_result = mir_loop4, owns, mem_tag = Mir)]
+#[blaze_memo::tracked(returns(as_ref), cycle_result = mir_loop4, owns, pass, mem_tag = Mir)]
 pub fn monomorphized_optimized_mir_body_query<'db>(
     db: &'db Db,
     def: InferBodyId<'db>,
@@ -487,7 +487,7 @@ pub fn monomorphized_optimized_mir_body_query<'db>(
     compute_monomorphized(db, MirOwner::Body(def), stage, subst, trait_env)
 }
 
-#[blaze_memo::tracked(returns(as_ref), cycle_result = mir_loop4, owns, mem_tag = Mir)]
+#[blaze_memo::tracked(returns(as_ref), cycle_result = mir_loop4, owns, pass, mem_tag = Mir)]
 pub fn monomorphized_optimized_mir_body_for_closure_query<'db>(
     db: &'db Db,
     closure: InternedClosureId<'db>,
@@ -499,7 +499,7 @@ pub fn monomorphized_optimized_mir_body_for_closure_query<'db>(
     compute_monomorphized(db, MirOwner::Closure(closure), stage, subst, trait_env)
 }
 
-#[blaze_memo::tracked(returns(as_ref), cycle_result = mir_loop4, owns, mem_tag = Mir)]
+#[blaze_memo::tracked(returns(as_ref), cycle_result = mir_loop4, owns, pass, mem_tag = Mir)]
 pub fn monomorphized_optimized_mir_body_for_coroutine_query<'db>(
     db: &'db Db,
     coroutine: InternedCoroutineId<'db>,
@@ -511,7 +511,7 @@ pub fn monomorphized_optimized_mir_body_for_coroutine_query<'db>(
     compute_monomorphized(db, MirOwner::Coroutine(coroutine), stage, subst, trait_env)
 }
 
-#[blaze_memo::tracked(returns(as_ref), cycle_result = mir_loop4, owns, mem_tag = Mir)]
+#[blaze_memo::tracked(returns(as_ref), cycle_result = mir_loop4, owns, pass, mem_tag = Mir)]
 pub fn monomorphized_optimized_mir_body_for_coroutine_by_move_query<'db>(
     db: &'db Db,
     coroutine: InternedCoroutineId<'db>,

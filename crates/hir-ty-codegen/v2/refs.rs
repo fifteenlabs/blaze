@@ -257,7 +257,7 @@ fn memo<'db>(
 
 // Nothing in its arguments is ever collected (the query database frees no interned value),
 // so they stay interned and are never verified.
-#[blaze_memo::tracked(returns(ref), owns)]
+#[blaze_memo::tracked(returns(ref), owns, pass)]
 fn code_walk<'db>(
     db: &'db Db,
     instance: Instance,
@@ -271,7 +271,7 @@ fn code_walk<'db>(
 /// `lang_start`'s walk: the library's body, whose `#[inline(always)]` callees of other crates
 /// (`main`'s return type's `Termination::report`) a unit builds in under its own settings, so
 /// it is walked under each of them as any instance is ([`Walking::builds`]).
-#[blaze_memo::tracked(returns(ref), owns)]
+#[blaze_memo::tracked(returns(ref), owns, pass)]
 fn start_walk(db: &Db, main: FunctionId, inlined: bool) -> Result<Walked, String> {
     let env = ParamEnvAndCrate { param_env: ParamEnv::empty(), krate: main.krate(db) };
     scratch(db, env, &Walking::plain(inlined).builds(), |walk| walk.start_shim(main))

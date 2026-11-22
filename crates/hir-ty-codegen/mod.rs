@@ -1916,7 +1916,7 @@ struct BodyTypes {
     poll: Option<StoredTy>,
 }
 
-#[blaze_memo::tracked(returns(ref), owns)]
+#[blaze_memo::tracked(returns(ref), owns, pass)]
 fn body_types<'db>(
     db: &'db Db,
     instance: Instance,
@@ -3024,7 +3024,7 @@ fn build<'db>(
 }
 
 /// The body of a small function, built to be put where the function is called.
-#[blaze_memo::tracked(returns(ref), owns, cycle_result = inlinable_cycle)]
+#[blaze_memo::tracked(returns(ref), owns, pass, cycle_result = inlinable_cycle)]
 fn inlinable(
     db: &Db,
     instance: Instance,
@@ -3050,7 +3050,7 @@ fn inlinable(
 /// is called, as LLVM's always-inliner puts it at every level rustc compiles at. `unit` is the
 /// v2 unit's settings it is built under (debug assertions, panic strategy, MIR options), part
 /// of the key; `None` in v1.
-#[blaze_memo::tracked(returns(ref), owns, cycle_result = always_inlinable_cycle)]
+#[blaze_memo::tracked(returns(ref), owns, pass, cycle_result = always_inlinable_cycle)]
 fn always_inlinable(
     db: &Db,
     instance: Instance,

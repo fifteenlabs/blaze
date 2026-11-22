@@ -79,6 +79,10 @@ pub(crate) struct Slot {
     /// The driver opened this arena ([`crate::Inputs::open`]): a key homed in any arena may
     /// name its ids, each such entry borrowing it when written ([`crate::home::mark_borrows`]).
     open: AtomicBool,
+    /// A pass's table ([`crate::Pass`]), no arena of a snapshot: no key is homed here, its
+    /// entries may name and read any arena of its snapshot, and nothing outlives it that
+    /// could name them.
+    pass: bool,
     /// The inputs' destructors, filled while the snapshot is built.
     drops: Lock<Vec<InputDrop, Global>>,
     /// Declared last: dropped after every field that points into it.
@@ -95,6 +99,16 @@ impl Slot {
     /// An empty arena `id` for the snapshot of `epoch`, with a borrow set for `capacity`
     /// arena indices.
     pub(crate) fn new(id: ArenaId, tag: Tag, epoch: u64, capacity: u32) -> Slot {
+        Slot::made(id, tag, epoch, capacity, false)
+    }
+
+    /// The table of a pass over the snapshot of `epoch` ([`crate::Pass`]), at `id`, an index
+    /// no arena has.
+    pub(crate) fn for_pass(id: ArenaId, tag: Tag, epoch: u64, capacity: u32) -> Slot {
+        Slot::made(id, tag, epoch, capacity, true)
+    }
+
+    fn made(id: ArenaId, tag: Tag, epoch: u64, capacity: u32, pass: bool) -> Slot {
         let arena = Arena::new(tag);
         let borrow_words = (capacity as usize).div_ceil(64);
         let (borrows, declared, reach, block) = {
@@ -122,6 +136,7 @@ impl Slot {
             closed: AtomicBool::new(false),
             sealed: AtomicBool::new(false),
             open: AtomicBool::new(false),
+            pass,
             drops: Lock::new("memo.arena.drops", Vec::new_in(Global)),
             arena,
         }
@@ -281,6 +296,11 @@ impl Slot {
 
     pub(crate) fn is_open(&self) -> bool {
         self.open.load(Ordering::Acquire)
+    }
+
+    /// Whether this is a pass's table ([`Slot::for_pass`]).
+    pub(crate) fn is_pass(&self) -> bool {
+        self.pass
     }
 
     /// Notes that an entry of this arena read from arena `from`, for the snapshot of `epoch`.

@@ -70,6 +70,9 @@ pub type MakeGiven = Box<dyn Fn(&blaze_memo::Builder, &blaze_memo::Inputs<'_>) +
 /// It has no `Default`: a build's is [`Db::new`] and a test's [`Db::for_tests`], each given the
 /// session's fact boundaries by its caller, and which one is never left to a default.
 pub struct Db {
+    /// The pass this copy is asked for ([`Db::in_pass`]), whose entries may point into any
+    /// arena of `snap`: declared first, so dropped before the snapshot it holds.
+    pass: Option<std::sync::Arc<blaze_memo::Pass, Global>>,
     snap: std::sync::Arc<Snap, Global>,
     files: Arc<Files>,
     /// The world; `None` in a [`Reader`]'s copy, which only reads its snapshot.
@@ -304,6 +307,7 @@ impl Db {
         files.forget();
         world.forget();
         Db {
+            pass: None,
             snap: std::sync::Arc::new_in(made.snap, Global),
             files,
             world: Some(Box::new_in(world, Global)),
@@ -732,9 +736,26 @@ impl Db {
         Ok((place.line().checked_sub(1).ok_or(())?, column - 1))
     }
 
-    /// A reader's copy: the same snapshot and files, no world.
+    /// A reader's copy for a pass over this snapshot (a unit's codegen): what the queries marked
+    /// `#[tracked(pass)]` compute when the pass asks them is kept in a table of the copy's own
+    /// ([`blaze_memo::Pass`]), freed when the last copy of it drops, so it lasts as long as the
+    /// pass and no longer. Every other entry goes to its arena as through this database.
+    pub fn in_pass(&self) -> Db {
+        Db {
+            pass: Some(std::sync::Arc::new_in(blaze_memo::Pass::new(&self.snap.memo), Global)),
+            ..self.reader_copy()
+        }
+    }
+
+    /// The pass this copy is asked for ([`Db::in_pass`]), if any.
+    pub fn pass(&self) -> Option<&blaze_memo::Pass> {
+        self.pass.as_deref()
+    }
+
+    /// A reader's copy: the same snapshot and files, no world, and the same pass if any.
     pub(crate) fn reader_copy(&self) -> Db {
         Db {
+            pass: self.pass.clone(), // clone: a reference count
             snap: std::sync::Arc::clone(&self.snap),
             files: Arc::clone(&self.files),
             world: None,
@@ -1372,6 +1393,11 @@ impl blaze_memo::Database for Db {
     #[inline]
     fn memo(&self) -> &blaze_memo::Memo {
         &self.snap.memo
+    }
+
+    #[inline]
+    fn pass(&self) -> Option<&blaze_memo::Pass> {
+        self.pass.as_deref()
     }
 }
 
