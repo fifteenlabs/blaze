@@ -1463,7 +1463,7 @@ impl Files {
     pub(crate) fn has_marks(&self) -> bool {
         let writer = self.lock();
         let marks = &writer.marks;
-        !(marks.files.is_empty() && marks.roots.is_empty() && !marks.session && !marks.named && marks.included.is_empty())
+        !(marks.files.is_empty() && marks.roots.is_empty() && !marks.session && !marks.named && !marks.named_moves && marks.included.is_empty())
     }
 
     /// The source root `file` is in, when that root is set.
@@ -1589,6 +1589,17 @@ impl Files {
     /// handle the snapshot's table keeps.
     pub(crate) fn make_named(&self, inputs: &Inputs<'_>) -> crate::named::NamedPaths {
         self.lock().named.make(inputs)
+    }
+
+    /// Makes the named paths' moves arena's inputs (`world::NAMED_MOVES_ARENA`): the handle the
+    /// snapshot's table keeps.
+    pub(crate) fn make_named_moves(&self, inputs: &Inputs<'_>) -> crate::named::NamedMoves {
+        self.lock().named.make_moves(inputs)
+    }
+
+    /// The table of every path named ([`crate::named`]), which the snapshot's table keeps.
+    pub(crate) fn named_table(&self) -> crate::named::PathTable {
+        self.lock().named.table()
     }
 
     /// The crates that read the included row `row`: whose arenas a read that moved drops.
@@ -1786,9 +1797,9 @@ impl Files {
                     .filter(|&of| writer.roots_of(of).is_empty()),
             );
             self.drop_orphan_aliases(&mut writer, orphans, |_| {});
-            if writer.named.publish(frame) {
-                writer.marks.named = true;
-            }
+            let published = writer.named.publish(frame);
+            writer.marks.named |= published.paths;
+            writer.marks.named_moves |= published.moves;
         })
     }
 

@@ -3179,9 +3179,9 @@ fn a_root_sealed_after_it_was_made(plant: Plant) -> Result<(), String> {
         Some(text) => text.clone(), // clone: the panic's text, for the oracle
         None => "a commit panicked with no text".to_owned(),
     })?;
-    // Roots are at 3 and 4 (session 0, list 1, named paths 2): root 1's, which `lib` is
-    // rooted in, is 4.
-    assert!(committed.dropped.contains(&4), "the root sealed now was made again: {:?}", committed.dropped);
+    // Roots are at 4 and 5 (session 0, list 1, named paths 2 and 3): root 1's, which `lib`
+    // is rooted in, is 5.
+    assert!(committed.dropped.contains(&5), "the root sealed now was made again: {:?}", committed.dropped);
     assert!(!committed.dropped.contains(&0), "sealing a root dropped the session: {:?}", committed.dropped);
     Ok(())
 }
@@ -3242,22 +3242,31 @@ fn a_crate_added_to_the_list_keeps_every_arena_not_depending_on_it() {
     assert!(planted.contains("dropped arenas"), "{planted}");
 }
 
-/// [`two_roots`] with `a`'s and `c`'s arenas holding a query's value and a lookup of a path no
-/// root names yet, then under `plant` a new source root naming that path (a build script's
-/// `OUT_DIR`, set as its script ends): the commit must keep the session's arena, `a`'s and
-/// `c`'s (neither reads a named path), and the lookup must find the new file.
+/// Crate `a` on root 0 whose `#[path]` module is a file of root 1, crate `c` on root 1, and an
+/// empty root 2 (a build script's `OUT_DIR` before its script ran), with `a`'s and `c`'s arenas
+/// holding a query's value, the module's lookup found (a hit, as `core`'s `#[path]` modules
+/// across roots are) and a lookup of a path no root names yet; then under `plant` root 2
+/// naming that path, as the script ends: the commit must keep the session's arena, `a`'s and
+/// `c`'s, the hit must not run again, and the lookup that found nothing must find the new file.
 fn a_root_named(plant: Plant) -> Result<(), String> {
     let mut db = test_db();
-    let (a, c, _) = two_roots(&mut db);
-    // The script's `OUT_DIR` is a source root before the script runs, with no file yet: a root
-    // added moves every crate's arena index.
+    let (fa, fc, out) = (FileId::from_raw(0), FileId::from_raw(1), FileId::from_raw(2));
+    put_root(&mut db, 0, &[(fa, "/ws/member/src/lib.rs", "#[path = \"../../shared/m.rs\"] mod m;")]);
+    put_root(&mut db, 1, &[(fc, "/ws/shared/m.rs", "pub fn f() {}")]);
     put_root(&mut db, 2, &[]);
+    let mut graph = CrateGraphBuilder::default();
+    let a = add(&mut graph, fa, CfgOptions::default(), Env::default());
+    let c = add(&mut graph, fc, CfgOptions::default(), Env::default());
+    let crates = set_graph(&mut db, graph);
+    let (a, c) = (crates[&a], crates[&c]);
     evaluate_in(&db, &[a, c]);
+    let hit = |db: &Db| shared_module(db, EditionedFileId::new(db, fa, Edition::Edition2021));
+    assert_eq!(hit(&db), Some((fc.index(), 13)), "the module across roots is found");
+    ran(&db, "shared_module");
     let generated = VfsPath::new_virtual_path("/target/out/c/generated.rs".to_owned());
     assert_eq!(db.file_for_path(&generated), None, "no root names the path yet");
     db.plant(plant);
     let before = [arena_of(&db, a), arena_of(&db, c)];
-    let out = FileId::from_raw(2);
     let committed = db.commit_with(|edit| {
         edit.set_file_text(out, "pub fn generated() {}").set_file_source_root(out, SourceRootId(2));
         let mut set = FileSet::default();
@@ -3272,22 +3281,33 @@ fn a_root_named(plant: Plant) -> Result<(), String> {
         ));
     }
     assert_eq!([arena_of(&db, a), arena_of(&db, c)], before, "`a` and `c` kept their arenas");
+    assert_eq!(hit(&db), Some((fc.index(), 13)));
+    let reran = ran(&db, "shared_module");
+    if reran != 0 {
+        return Err(format!("a root naming a new path ran the lookup that found its path again ({reran} runs)"));
+    }
     assert_eq!(db.file_for_path(&generated), Some(out), "the lookup that found nothing finds the new file");
     Ok(())
 }
 
 /// The invariant: a source root that names a new path (in a cold build, every build script's
-/// `OUT_DIR` as its script ends) moves the named paths' own arena and keeps every arena that
-/// read no named path (the session's, every crate's), while a lookup that found nothing finds
-/// the path after. The control: with `Plant::NamedMarksSession` (the buckets singletons of the
-/// session's, as they were: a cold build of a large workspace dropped all of its ~2,900 arenas
-/// at each script's end, some twenty times, and held the old front end beside the new one
-/// while its readers ran) the oracle names the drop.
+/// `OUT_DIR` as its script ends) moves the named paths' own arena alone: it keeps every arena
+/// that looked up no missing path (the session's, every crate's), a lookup that found its path
+/// is not run again, and a lookup that found nothing finds the path after. The controls: with
+/// `Plant::NamedMarksSession` (the buckets singletons of the session's, as they were: a cold
+/// build of a large workspace dropped all of its ~2,900 arenas at each script's end, some
+/// twenty times, and held the old front end beside the new one while its readers ran) the
+/// oracle names the drop; with `Plant::NamedPathsMarkHits` (one arena for both kinds of bucket,
+/// which every hit borrowed: each new path then dropped every crate, as each depends on
+/// `core`, whose `#[path]` modules hit) it names `a`'s arena, whose root's arena the hit
+/// borrowed, dropped.
 #[test]
 fn a_root_naming_a_new_path_keeps_every_arena_that_read_no_named_path() {
     a_root_named(Plant::None).unwrap_or_else(|why| panic!("{why}"));
     let planted = a_root_named(Plant::NamedMarksSession).expect_err("a new path that dropped the session was not caught");
     assert!(planted.contains("dropped arenas"), "{planted}");
+    let planted = a_root_named(Plant::NamedPathsMarkHits).expect_err("a new path that ran a hit again was not caught");
+    assert!(planted.contains("dropped arenas") && planted.contains("`a`'s"), "{planted}");
 }
 
 /// The invariant: a crate's other `OUT_DIR`s are those of the listed crates of its root, its

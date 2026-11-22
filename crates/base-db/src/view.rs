@@ -485,9 +485,9 @@ impl Files {
         let gone = plan.removed.iter().map(|&(_, id)| id);
         self.drop_orphan_aliases(writer, gone, |alias| removed.push(alias));
         writer.write_root_contents(&changed_roots, frame);
-        if writer.named.publish(frame) {
-            writer.marks.named = true;
-        }
+        let published = writer.named.publish(frame);
+        writer.marks.named |= published.paths;
+        writer.marks.named_moves |= published.moves;
 
         for &(_, id) in &plan.removed {
             writer.view_ids.remove(id);

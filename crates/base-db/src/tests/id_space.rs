@@ -118,17 +118,17 @@ fn ids_across_sessions(plant: Plant) -> Result<(usize, usize), String> {
             edit.set_file_text(lib_file, &format!("pub fn callee() -> u32 {{ {round} }}"));
         });
         // The library's source root's arena, then `lib`'s and `top`'s: never the session's, the
-        // crate list's (1), the named paths' (2) nor the workspace root's.
-        assert_eq!(&sealed.dropped[..], &[4, 5, 6], "a sealed crate's write drops it and its dependents alone");
+        // crate list's (1), the named paths' (2 and 3) nor the workspace root's.
+        assert_eq!(&sealed.dropped[..], &[5, 6, 7], "a sealed crate's write drops it and its dependents alone");
         makings += sealed.dropped.len();
         seen.note(&db, &keys);
         fail_a_commit(&mut db, keys[1], top_file, round);
         let fresh = db.commit_with(|edit| {
             edit.set_file_text(top_file, &format!("pub fn after{round}() {{}}"));
         });
-        // The session, the crate list's, the named paths', the two source roots' arenas, then
-        // `lib`'s and `top`'s.
-        assert_eq!(&fresh.dropped[..], &[0, 1, 2, 3, 4, 5, 6], "the commit after a failed one makes every arena again");
+        // The session, the crate list's, the named paths' two, the two source roots' arenas,
+        // then `lib`'s and `top`'s.
+        assert_eq!(&fresh.dropped[..], &[0, 1, 2, 3, 4, 5, 6, 7], "the commit after a failed one makes every arena again");
         makings += fresh.dropped.len();
         seen.none_again(&db, &keys)?;
         assert_eq!(db.nonce(), nonce, "a new session goes on in the database's id space and nonce");

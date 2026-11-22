@@ -457,17 +457,13 @@ impl Db {
         let mut target = root.path_for_file(&path.anchor)?.clone();
         target.pop();
         let target = target.join(path.path)?;
-        let file = crate::named::lookup(self, &target)?;
-        let there = self.source_root(self.file_source_root(file).source_root_id(self));
-        (there.source_root_ref(self).file_for_path(&target) == Some(&file)).then_some(file)
+        crate::named::lookup(self, &target)
     }
 
     /// The file a source root names at `path`, tracked as [`Db::resolve_path`]'s lookup outside
     /// the anchor's root is.
     pub fn file_for_path(&self, path: &VfsPath) -> Option<FileId> {
-        let file = crate::named::lookup(self, path)?;
-        let there = self.source_root(self.file_source_root(file).source_root_id(self));
-        (there.source_root_ref(self).file_for_path(path) == Some(&file)).then_some(file)
+        crate::named::lookup(self, path)
     }
 
     /// The path the file's source root has it at.
