@@ -21,7 +21,7 @@ use std::{
 
 use blaze_mem::ArenaLocal;
 
-use crate::{Kind, Read, record::Lists};
+use crate::{Kind, record::Lists};
 
 const FANOUT: usize = 16;
 const BITS: u32 = 4;
@@ -81,11 +81,11 @@ impl Head {
         self.lists
     }
 
-    /// The rows the entry's run read itself, sorted and deduplicated: input rows and one
-    /// [`Read::Query`] per boundary asked. Not what the value depends on: that is the flat
-    /// list ([`crate::record::flat_of`]), these plus everything [`Head::callees`] read.
-    pub(crate) fn direct_reads(&self) -> &[Read] {
-        self.lists().map_or(&[], Lists::direct)
+    /// How many rows the entry's run read itself: input rows and one [`crate::Read::Query`]
+    /// per boundary asked. Not what the value depends on: that is the flat list
+    /// ([`crate::record::flat_of`]), these plus everything [`Head::callees`] read.
+    pub(crate) fn direct_len(&self) -> usize {
+        self.lists().map_or(0, |it| it.direct().len())
     }
 
     /// The entries (not boundaries) the entry's run asked, each once.

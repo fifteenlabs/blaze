@@ -215,7 +215,9 @@ pub fn record_in<T, A: Allocator>(
     // An outer run read what this work read: its direct rows and the entries it asked, as
     // though asked there (the outer run's own flat list reaches the rest through them).
     task::replay_taken(&taken);
-    let rows = flatten_in(memo, &taken.reads, &taken.callees, alloc, &|out: &mut dyn fmt::Write| {
+    let mut rows = Vec::new_in(alloc);
+    rows.extend_from_slice(&taken.reads);
+    let rows = flatten_in(memo, rows, &taken.callees, &|out: &mut dyn fmt::Write| {
         let _ = out.write_str("a piece of work recorded by `blaze_memo::record`");
     });
     Ok((value, rows))
@@ -325,7 +327,7 @@ pub fn record_readers<T>(memo: &Memo, work: impl FnOnce() -> T) -> Result<(T, Re
         asked.push((KindId(head.kind), asker));
         let Some(lists) = head.lists() else { continue };
         let reader = Reader::Query { kind: KindId(head.kind), key_hash: head.hash, at };
-        rows.extend(lists.direct().iter().map(|read| (*read, reader)));
+        rows.extend(lists.direct().map(|read| (read, reader)));
         todo.extend(lists.callees().iter().map(|callee| (*callee, at)));
     }
     rows.sort_unstable();
@@ -352,13 +354,33 @@ pub fn record_readers<T>(memo: &Memo, work: impl FnOnce() -> T) -> Result<(T, Re
 pub(crate) struct Lists {
     /// The arena these lists are in: where the flat list is kept when made.
     slot: *const Slot,
-    /// Input rows and boundary rows, sorted, deduplicated, each fact with one digest.
-    direct: *const [Read],
+    /// The direct rows that are input rows, sorted, deduplicated, each fact with one digest:
+    /// the rows of the direct list before its first boundary row ([`Read`] orders every
+    /// [`Read::Input`] first).
+    inputs: *const [Read],
+    /// The direct rows that are boundary rows, sorted and deduplicated, kept as the kind and the
+    /// key alone ([`Boundary`]): 16 bytes a row, not the 72 of a [`Read`], whose size is its
+    /// input row's. Most direct rows are these (187 M of 213 M rows, 12.5 of 14.3 GiB, 13
+    /// minutes into fifteen's cold build, when they were [`Read`]s).
+    boundaries: *const [Boundary],
     /// Each entry asked that is not a boundary, once, ordered by address (only to merge
     /// duplicates: nothing is output in this order).
     callees: *const [*const Head],
     /// The flat list ([`Flat`]), null until made.
     flat: AtomicPtr<Flat>,
+}
+
+/// A [`Read::Query`] row as a list keeps it.
+#[derive(Clone, Copy)]
+struct Boundary {
+    kind: KindId,
+    key: Gid,
+}
+
+impl Boundary {
+    fn read(self) -> Read {
+        Read::Query { kind: self.kind, key: self.key }
+    }
 }
 
 /// A made flat list, in its lists' arena.
@@ -378,19 +400,43 @@ impl Lists {
         if reads.is_empty() && callees.is_empty() {
             return ptr::null();
         }
-        let direct: *const [Read] = local.alloc_slice_copy(reads);
+        let split = reads.partition_point(|read| matches!(read, Read::Input { .. }));
+        let (inputs, boundaries) = reads.split_at(split);
+        let inputs: *const [Read] = local.alloc_slice_copy(inputs);
+        let boundaries: *const [Boundary] = local.alloc_slice_fill_with(boundaries.len(), |at| match boundaries[at] {
+            Read::Query { kind, key } => Boundary { kind, key },
+            Read::Input { .. } => unreachable!("a direct list is sorted: its input rows come first"),
+        });
         let callees: *const [*const Head] = local.alloc_slice_copy(callees);
-        local.alloc(Lists { slot: ptr::from_ref(slot), direct, callees, flat: AtomicPtr::new(ptr::null_mut()) })
+        local.alloc(Lists {
+            slot: ptr::from_ref(slot),
+            inputs,
+            boundaries,
+            callees,
+            flat: AtomicPtr::new(ptr::null_mut()),
+        })
     }
 
-    pub(crate) fn direct(&self) -> &[Read] {
+    /// The direct rows: the input rows, then the boundary rows, sorted as the run's list was.
+    pub(crate) fn direct(&self) -> impl ExactSizeIterator<Item = Read> + '_ {
         // SAFETY: made in `slot`'s arena with these lists, which live as long as it.
-        unsafe { &*self.direct }
+        let (inputs, boundaries) = unsafe { (&*self.inputs, &*self.boundaries) };
+        Direct { inputs: inputs.iter(), boundaries: boundaries.iter() }
     }
 
     pub(crate) fn callees(&self) -> &[*const Head] {
         // SAFETY: as for `direct`.
         unsafe { &*self.callees }
+    }
+
+    fn inputs(&self) -> &[Read] {
+        // SAFETY: as for `direct`.
+        unsafe { &*self.inputs }
+    }
+
+    fn boundaries(&self) -> &[Boundary] {
+        // SAFETY: as for `direct`.
+        unsafe { &*self.boundaries }
     }
 
     /// The flat list if made.
@@ -414,10 +460,12 @@ impl Lists {
         if let Some(made) = self.made() {
             return made;
         }
-        if self.callees().is_empty() {
-            return self.direct();
+        if self.callees().is_empty() && self.boundaries().is_empty() {
+            return self.inputs();
         }
-        let rows = flatten_in(memo, self.direct(), self.callees(), Global, named);
+        let mut rows = Vec::new_in(Global);
+        rows.extend(self.direct());
+        let rows = flatten_in(memo, rows, self.callees(), named);
         // SAFETY: the lists' own arena, alive while the lists are.
         let slot = unsafe { &*self.slot };
         let made = with_local(slot, |local| -> *mut Flat {
@@ -433,6 +481,27 @@ impl Lists {
     }
 }
 
+/// [`Lists::direct`]'s iterator.
+struct Direct<'a> {
+    inputs: std::slice::Iter<'a, Read>,
+    boundaries: std::slice::Iter<'a, Boundary>,
+}
+
+impl Iterator for Direct<'_> {
+    type Item = Read;
+
+    fn next(&mut self) -> Option<Read> {
+        self.inputs.next().copied().or_else(|| self.boundaries.next().map(|it| it.read()))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.inputs.len() + self.boundaries.len();
+        (len, Some(len))
+    }
+}
+
+impl ExactSizeIterator for Direct<'_> {}
+
 /// The flat list of the entry `head` starts ([`Lists::flat`]); empty when it read nothing.
 pub(crate) fn flat_of<'a>(memo: &Memo, head: &'a Head) -> &'a [Read] {
     let Some(lists) = head.lists() else { return &[] };
@@ -445,9 +514,9 @@ fn name_entry(head: &Head, out: &mut dyn fmt::Write) {
     let _ = write!(out, "an entry of {} (key hash {:#018x})", head.kind.name(), head.hash);
 }
 
-/// `direct` and the direct rows of every entry reachable through `callees`, each entry visited
-/// once (and none below an entry whose flat list is made: that list is taken whole), sorted and
-/// deduplicated, in `alloc`. The walk's own scratch (the visited set and the stack) is on the
+/// `rows` (the direct rows of whose list it is) and the direct rows of every entry reachable
+/// through `callees`, each entry visited once (and none below an entry whose flat list is made:
+/// that list is taken whole), sorted and deduplicated, in `rows`' allocator. The walk's own scratch (the visited set and the stack) is on the
 /// global heap and freed at its end. Bounded: each entry is pushed once per row naming it and
 /// expanded once.
 ///
@@ -456,13 +525,10 @@ fn name_entry(head: &Head, out: &mut dyn fmt::Write) {
 /// As [`Lists::flat`]; `named` names whose rows they are.
 fn flatten_in<A: Allocator>(
     memo: &Memo,
-    direct: &[Read],
+    mut rows: Vec<Read, A>,
     callees: &[*const Head],
-    alloc: A,
     named: &dyn Fn(&mut dyn fmt::Write),
 ) -> Vec<Read, A> {
-    let mut rows = Vec::new_in(alloc);
-    rows.extend_from_slice(direct);
     if !callees.is_empty() {
         let mut seen: blaze_hash::HashSet<*const Head, Global> = blaze_hash::HashSet::new_in(Global);
         let mut todo: Vec<*const Head, Global> = Vec::new_in(Global);
@@ -480,7 +546,7 @@ fn flatten_in<A: Allocator>(
                 rows.extend_from_slice(made);
                 continue;
             }
-            rows.extend_from_slice(lists.direct());
+            rows.extend(lists.direct());
             todo.extend_from_slice(lists.callees());
         }
     }
@@ -507,5 +573,49 @@ pub(crate) fn one_digest_each(rows: &[Read], named: &dyn Fn(&mut dyn fmt::Write)
                 x.id, x.digest, y.digest
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use blaze_ids::ContentId;
+    use blaze_mem::Tag;
+
+    use super::{AROUND_INPUTS, Fact, KindId, Lists, Read};
+    use crate::{ArenaId, CycleKind, Gid, Kind, arena::Slot, arena::with_local};
+
+    static BOUNDARY: Kind = Kind::new("blaze_memo::record::tests::boundary", CycleKind::Panic);
+
+    /// A list of what a run read directly, as a codegen run's is (a few input rows, thousands of
+    /// boundaries asked): kept as it was given, in order, and its boundary rows at 16 bytes each,
+    /// not a [`Read`]'s 72. Kept as [`Read`]s, boundary rows were 12.5 of the 14.3 GiB the read
+    /// lists held 13 minutes into fifteen's cold build.
+    #[test]
+    fn a_list_of_boundary_rows_keeps_each_in_the_size_of_its_kind_and_key() {
+        const BOUNDARIES: u32 = 10_000;
+        let slot = Slot::new(ArenaId::new(1, 0), Tag::Query, 0, 64);
+        let mut reads: Vec<Read> = (0..4_u8)
+            .map(|at| {
+                let fact = Fact { id: ContentId([at; 32]), digest: ContentId([at + 1; 32]) };
+                Read::Input { kind: KindId(&AROUND_INPUTS), fact }
+            })
+            .collect();
+        reads.extend((0..BOUNDARIES).map(|at| Read::Query {
+            kind: KindId(&BOUNDARY),
+            key: Gid::in_arena(ArenaId::new(2, 0), at),
+        }));
+        reads.sort_unstable();
+        let before = slot.allocated();
+        let lists = with_local(&slot, |local| Lists::in_arena(&slot, local, &reads, &[]));
+        let taken = slot.allocated() - before;
+        // SAFETY: just made in `slot`'s arena, which lives to the end of the test.
+        let lists = unsafe { &*lists };
+        assert!(lists.direct().eq(reads.iter().copied()), "the direct rows read back as given, in order");
+        assert_eq!(lists.direct().len(), reads.len());
+        let most = BOUNDARIES as usize * 16 + 4 * size_of::<Read>() + (128 << 10);
+        assert!(
+            taken <= most,
+            "{taken} bytes of the arena for {BOUNDARIES} boundary rows and 4 input rows: at most {most}"
+        );
     }
 }

@@ -164,7 +164,7 @@ pub fn fetch<'db, Q: Query>(
         counts::hit();
         if memo.plant() == crate::Plant::HitChecks {
             // A revalidation's walk: each row the entry read directly, each entry it asked.
-            for _ in 0..head.direct_reads().len() + head.callees().len() {
+            for _ in 0..head.direct_len() + head.callees().len() {
                 counts::hit_check();
             }
             counts::hit_check();

@@ -131,6 +131,12 @@ impl Slot {
         self.arena.held()
     }
 
+    /// Bytes the arena's locals took in blocks and large regions.
+    #[cfg(test)]
+    pub(crate) fn allocated(&self) -> usize {
+        self.arena.allocated()
+    }
+
     /// A bump allocator into the arena for one [`with_local`] call: on in a block a lane keeps,
     /// trying `first` and then the others, else a new local that takes a block at its first
     /// allocation.
