@@ -3,14 +3,13 @@
 
 use std::{
     alloc::Global,
-    cell::UnsafeCell,
-    mem::MaybeUninit,
-    ptr,
-    sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering},
+    cell::Cell,
+    ptr::{self, NonNull},
+    sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 
 use blaze_core::lock::Lock;
-use blaze_mem::{Arena, ArenaLocal, Tag};
+use blaze_mem::{Arena, ArenaLocal, Tag, arena::BLOCK};
 
 use crate::{
     ArenaId, SPILL,
@@ -25,9 +24,18 @@ const SEGMENTS: usize = 26;
 /// holds the count across one table insert, never across a run.
 const FREEZE_SPINS: u64 = 1 << 32;
 
-/// Each arena's serial, so a thread's cached [`ArenaLocal`] is never used for another arena
-/// made at the same address.
-static SERIALS: AtomicU64 = AtomicU64::new(1);
+/// How many partly used blocks an arena keeps for its next allocations ([`Slot::lanes`]): about
+/// as many as threads allocate into one arena at once, so two rarely want one lane.
+const LANES: usize = 8;
+
+/// A block with less room than this is not kept in a lane: the next allocation would take a
+/// block anyway.
+const KEPT_ROOM: usize = 256;
+
+/// One lane of [`Slot::lanes`], on a cache line of its own: a partly used block of the arena and
+/// the bytes of it used (`block | used`, the block being `BLOCK`-aligned), or 0 for none.
+#[repr(align(128))]
+struct Lane(AtomicU64);
 
 /// A destructor on the arena's drop list, run when the arena drops: an input's fields, an
 /// `owns` value, a `keep_owned` value ([`Slot::drop_owned`], the one way onto the list).
@@ -38,7 +46,11 @@ struct InputDrop {
 
 pub(crate) struct Slot {
     pub(crate) id: ArenaId,
-    serial: u64,
+    /// The arena's partly used blocks, each lent to one allocation at a time ([`with_local`]):
+    /// whoever allocates here next bumps on in one of them, so an arena holds about one
+    /// unfilled block per thread writing to it at once, however many arenas a thread moves
+    /// between.
+    lanes: [Lane; LANES],
     /// The epoch of the one snapshot that may write here; a predecessor that shares it writes
     /// to its spill table instead.
     epoch: AtomicU64,
@@ -85,15 +97,19 @@ impl Slot {
     pub(crate) fn new(id: ArenaId, tag: Tag, epoch: u64, capacity: u32) -> Slot {
         let arena = Arena::new(tag);
         let borrow_words = (capacity as usize).div_ceil(64);
-        let (borrows, declared, reach) = {
+        let (borrows, declared, reach, block) = {
             let local = arena.local();
             let words =
                 || local.alloc_slice_fill_with(borrow_words, |_| AtomicU64::new(0)).as_ptr();
-            (words(), words(), words())
+            (words(), words(), words(), local.into_block())
         };
+        let lanes = [const { Lane(AtomicU64::new(0)) }; LANES];
+        if let Some(block) = block {
+            lanes[0].0.store(kept(block), Ordering::Relaxed);
+        }
         Slot {
             id,
-            serial: SERIALS.fetch_add(1, Ordering::Relaxed),
+            lanes,
             epoch: AtomicU64::new(epoch),
             writers: AtomicU32::new(0),
             trie: Trie::new(),
@@ -113,6 +129,48 @@ impl Slot {
 
     pub(crate) fn held(&self) -> usize {
         self.arena.held()
+    }
+
+    /// A bump allocator into the arena for one [`with_local`] call: on in a block a lane keeps,
+    /// trying `first` and then the others, else a new local that takes a block at its first
+    /// allocation.
+    fn lend(&self, first: usize) -> ArenaLocal<'_> {
+        for at in 0..LANES {
+            let lane = &self.lanes[(first + at) % LANES].0;
+            if lane.load(Ordering::Relaxed) == 0 {
+                continue;
+            }
+            let taken = lane.swap(0, Ordering::Acquire);
+            if let Some(block) = NonNull::new((taken as usize & !(BLOCK - 1)) as *mut u8) {
+                // SAFETY: a lane holds only a block a local of this arena gave up
+                // (`give_back`, `new`), with its used bytes; the swap took it out, so this
+                // call alone bumps in it.
+                return unsafe { ArenaLocal::resume(&self.arena, block, taken as usize & (BLOCK - 1)) };
+            }
+        }
+        self.arena.local()
+    }
+
+    /// Keeps the block `local` bumped in for the next allocation: in an empty lane, `first`
+    /// first, or in place of the block with the least room when it has more. A block that loses
+    /// (all lanes held, by blocks with more room) strands its tail, as a full one does.
+    fn give_back(&self, first: usize, local: ArenaLocal<'_>) {
+        let Some(block) = local.into_block() else { return };
+        let mine = kept(block);
+        if mine == 0 {
+            return;
+        }
+        for at in 0..LANES {
+            let lane = &self.lanes[(first + at) % LANES].0;
+            if lane.compare_exchange(0, mine, Ordering::Release, Ordering::Relaxed).is_ok() {
+                return;
+            }
+        }
+        let lane = &self.lanes[first].0;
+        let theirs = lane.load(Ordering::Relaxed);
+        if theirs != 0 && room(theirs) < room(mine) {
+            _ = lane.compare_exchange(theirs, mine, Ordering::AcqRel, Ordering::Relaxed);
+        }
     }
 
     fn borrow_words(&self) -> &[AtomicU64] {
@@ -401,70 +459,145 @@ fn bits(words: &[AtomicU64]) -> impl Iterator<Item = u32> + '_ {
     })
 }
 
-/// How many arenas a thread keeps a bump allocator into at once.
-const WAYS: usize = 8;
+/// `block` as a lane holds it ([`Lane`]), 0 when it has too little room to keep.
+fn kept((block, used): (NonNull<u8>, usize)) -> u64 {
+    match BLOCK - used >= KEPT_ROOM {
+        true => block.as_ptr() as u64 | used as u64,
+        false => 0,
+    }
+}
 
-/// A thread's bump allocators, one per recently used arena: a run allocates into its home
-/// arena through the thread's, so a 64 KiB block is taken per (thread, arena), not per run.
-/// The cost: an arena a thread stops using strands at most one block's unused tail, and
-/// replacing a way strands that way's tail.
-struct Locals {
-    serial: [u64; WAYS],
-    local: [MaybeUninit<ArenaLocal<'static>>; WAYS],
-    next: usize,
-    busy: bool,
+/// The room left in a block a lane holds.
+fn room(lane: u64) -> usize {
+    BLOCK - (lane as usize & (BLOCK - 1))
 }
 
 thread_local! {
-    static LOCALS: UnsafeCell<Locals> = const {
-        UnsafeCell::new(Locals {
-            serial: [0; WAYS],
-            local: [const { MaybeUninit::uninit() }; WAYS],
-            next: 0,
-            busy: false,
-        })
-    };
+    /// The lane this thread tries first in every arena ([`Slot::lanes`]), handed out in turn.
+    static LANE: Cell<usize> = const { Cell::new(usize::MAX) };
 }
 
-/// Runs `f` with this thread's bump allocator into `slot`'s arena. `f` runs no user code (an
-/// allocation, a table insert); a nested call panics.
-///
-/// Never inlined, as every read of a thread-local in this crate is (`task::innermost_ptr` says
-/// why): a fetch allocates before its run's function and after it, the function may park the
-/// fiber and resume on another worker, and an inlined copy may keep the first worker's
-/// `LOCALS` address for the second allocation: two threads in one bump allocator.
+static NEXT_LANE: AtomicUsize = AtomicUsize::new(0);
+
+/// This thread's first lane. Only a hint: any lane is correct, so a fiber that moved to another
+/// worker since asking still allocates soundly.
 #[inline(never)]
+fn first_lane() -> usize {
+    LANE.with(|it| {
+        if it.get() == usize::MAX {
+            it.set(NEXT_LANE.fetch_add(1, Ordering::Relaxed) % LANES);
+        }
+        it.get()
+    })
+}
+
+/// Runs `f` with a bump allocator into `slot`'s arena. `f` runs no user code (an allocation, a
+/// table insert).
+///
+/// The allocator goes on in a partly used block the arena keeps ([`Slot::lanes`]), taken for
+/// this call alone, and the block goes back after it, so the next allocation into the arena,
+/// from any thread, fills it on. A block is taken from the arena only when every block it
+/// keeps is lent out or full. Kept per thread instead (a thread's last few arenas, until
+/// 2026-11-22), a block was taken whenever a thread came back to an arena it had moved away
+/// from, and a codegen walk, whose runs move between hundreds of crates' arenas, took a 64 KiB
+/// block for an allocation of a few hundred bytes: a cold build of turso_sdk_kit took 1.19 M
+/// blocks, 62.9 GiB of them stranded for 9.5 GiB of values, most of it in its last crate's
+/// walk.
 pub(crate) fn with_local<R>(slot: &Slot, f: impl FnOnce(&ArenaLocal<'_>) -> R) -> R {
-    LOCALS.with(|cell| {
-        // SAFETY: the thread's own, and `busy` refuses a second borrow below.
-        let locals = unsafe { &mut *cell.get() };
-        assert!(!locals.busy, "a memo allocation inside another on one thread");
-        locals.busy = true;
-        struct Free<'a>(&'a mut bool);
-        impl Drop for Free<'_> {
-            fn drop(&mut self) {
-                *self.0 = false;
+    let first = first_lane();
+    let local = slot.lend(first);
+    let made = f(&local);
+    slot.give_back(first, local);
+    made
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Barrier;
+
+    use blaze_mem::{Tag, arena::BLOCK};
+
+    use super::{LANES, Slot, with_local};
+    use crate::ArenaId;
+
+    fn arenas(n: u32) -> Vec<Slot> {
+        (1..=n).map(|index| Slot::new(ArenaId::new(index, 0), Tag::Query, 0, 64)).collect()
+    }
+
+    /// The invariant: an arena takes a block only when every block it keeps is full or lent
+    /// out, so a thread moving between many arenas, a small allocation in each in turn (a
+    /// codegen walk's runs, each homed in its own crate's arena), fills one block per arena.
+    /// Kept per thread for its last eight arenas, each return to an arena took a fresh block:
+    /// 64 arenas visited 32 times each took 2,048 blocks (128 MiB) for 256 KiB of values.
+    #[test]
+    fn a_thread_moving_between_many_arenas_fills_one_block_in_each() {
+        let slots = arenas(64);
+        let before: Vec<usize> = slots.iter().map(|it| it.arena.allocated()).collect();
+        for _ in 0..32 {
+            for slot in &slots {
+                with_local(slot, |local| {
+                    local.alloc([0_u64; 16]);
+                });
             }
         }
-        let way = match locals.serial.iter().position(|it| *it == slot.serial) {
-            Some(way) => way,
-            None => {
-                let way = locals.next;
-                locals.next = (way + 1) % WAYS;
-                let local = slot.arena.local();
-                // SAFETY: the local is used only while its serial is `slot.serial`, which no
-                // other arena has, and only by a caller holding the slot, so the arena it points
-                // into is alive whenever it is used; `ArenaLocal` has no destructor, so an
-                // entry left for a dead arena is never touched again.
-                let local: ArenaLocal<'static> = unsafe { std::mem::transmute(local) };
-                locals.local[way] = MaybeUninit::new(local);
-                locals.serial[way] = slot.serial;
-                way
-            }
-        };
-        // SAFETY: written above or when the serial was set.
-        let local = unsafe { locals.local[way].assume_init_ref() };
-        let _free = Free(&mut locals.busy);
-        f(local)
-    })
+        for (slot, before) in slots.iter().zip(before) {
+            assert_eq!(
+                slot.arena.allocated() - before,
+                0,
+                "arena {:?} took {} bytes of blocks past the one its making took, for 32 values of \
+                 128 bytes",
+                slot.id,
+                slot.arena.allocated() - before
+            );
+        }
+        let taken: usize = slots.iter().map(|it| it.arena.allocated()).sum();
+        assert!(taken <= slots.len() * BLOCK, "{taken} bytes of blocks for 64 arenas");
+    }
+
+    /// The control: a block is lent to one allocation at a time, so values made at once on
+    /// many threads into the same arenas never overlap, and a block given back by one thread
+    /// is filled on by another.
+    #[test]
+    fn values_made_at_once_on_many_threads_never_overlap() {
+        const THREADS: usize = 2 * LANES;
+        const EACH: usize = 2_000;
+        let slots = arenas(3);
+        let start = Barrier::new(THREADS);
+        let made: Vec<Vec<(usize, usize)>> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..THREADS)
+                .map(|thread| {
+                    let (slots, start) = (&slots, &start);
+                    scope.spawn(move || {
+                        start.wait();
+                        (0..EACH)
+                            .map(|at| {
+                                let slot = &slots[(thread + at) % slots.len()];
+                                let value = with_local(slot, |local| {
+                                    std::ptr::from_mut(local.alloc([thread as u64; 8]))
+                                });
+                                (value as usize, thread)
+                            })
+                            .collect()
+                    })
+                })
+                .collect();
+            workers.into_iter().map(|it| it.join().expect("a writer thread")).collect()
+        });
+        let mut all: Vec<(usize, usize)> = made.into_iter().flatten().collect();
+        all.sort_unstable();
+        for pair in all.windows(2) {
+            assert!(pair[0].0 + 64 <= pair[1].0, "two values overlap: {pair:?}");
+        }
+        for &(at, thread) in &all {
+            // SAFETY: a value made above, in an arena still alive.
+            let value = unsafe { *(at as *const [u64; 8]) };
+            assert_eq!(value, [thread as u64; 8], "a value written over by another thread");
+        }
+        let taken: usize = slots.iter().map(|it| it.arena.allocated()).sum();
+        let needed = THREADS * EACH * 64;
+        assert!(
+            taken <= needed + slots.len() * (LANES + 1) * BLOCK,
+            "{taken} bytes of blocks for {needed} bytes of values"
+        );
+    }
 }
