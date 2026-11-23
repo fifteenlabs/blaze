@@ -1614,9 +1614,26 @@ fn short(args: &[String]) -> Result<bool, String> {
 
 /// Whether `root_dir` is one later builds are of again, whose last plan and front end are
 /// kept: a checkout's, not the directory of one agent's view (under `views`), which no other
-/// view shares.
-fn lasting(views: &str, root_dir: &str) -> bool {
-    root_dir.strip_prefix(views).is_none_or(|rest| !rest.starts_with('/'))
+/// view shares, nor one inside `outputs`, the build and target directories of the checkouts'
+/// plans: a workspace there is one a build script wrote into its `OUT_DIR` and built by a
+/// nested `cargo build` (cubeb-sys' CMake building cubeb-coreaudio-rs), which nobody edits and
+/// which is built again only when the script runs again. Kept, its front end held a second
+/// database of std and the nested build's crates until the daemon ended: in fifteen's
+/// `-p cubeb-sys`, 3.4 GiB resident (the query tag 2.4, the heap 1.8) once both builds had
+/// ended.
+fn lasting<'a>(views: &str, outputs: impl IntoIterator<Item = &'a str>, root_dir: &str) -> bool {
+    // A directory that is no path (a plan of no disk names none) holds nothing.
+    let inside = |dir: &str| {
+        !dir.is_empty() && root_dir.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/'))
+    };
+    !inside(views) && !outputs.into_iter().any(inside)
+}
+
+/// The build and target directories of every plan `roots` keeps: what [`lasting`] tells a
+/// nested build's workspace by.
+fn plans_outputs<S: Steps>(roots: &Roots<S>) -> impl Iterator<Item = &str> {
+    (roots.plans.iter().flatten())
+        .flat_map(|plan| [plan.units.build_dir.as_str(), plan.units.target_dir.as_str()])
 }
 
 /// Whether `work` builds from the head's last plan when it is of the same view and config. A
@@ -5545,7 +5562,8 @@ impl<S: Steps> Jobs<S> {
                     .unwrap_or_else(|| format!("{}/{:x}", setup.views, opened.view.root)),
             },
         };
-        let root = lasting(&setup.views, &root_dir).then(|| roots.intern(&root_dir));
+        let root = lasting(&setup.views, plans_outputs(roots), &root_dir)
+            .then(|| roots.intern(&root_dir));
         // clone: the config owns its mounts, once per view
         let mut mounts =
             vec![Mount { at: root_dir.clone(), origin: Origin::View, under: String::new() }];
