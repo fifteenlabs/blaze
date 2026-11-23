@@ -523,6 +523,9 @@ fn name_entry(head: &Head, out: &mut dyn fmt::Write) {
 /// # Panics
 ///
 /// As [`Lists::flat`]; `named` names whose rows they are.
+/// Below this many rows a flat list in the making is left as gathered until its end.
+const FLAT_COMPACT_FROM: usize = 1 << 12;
+
 fn flatten_in<A: Allocator>(
     memo: &Memo,
     mut rows: Vec<Read, A>,
@@ -533,7 +536,16 @@ fn flatten_in<A: Allocator>(
         let mut seen: blaze_hash::HashSet<*const Head, Global> = blaze_hash::HashSet::new_in(Global);
         let mut todo: Vec<*const Head, Global> = Vec::new_in(Global);
         todo.extend_from_slice(callees);
+        // The entries' direct lists repeat each other's rows (a crate's boundaries, asked by
+        // each of its callers), so the rows are merged whenever they doubled, as a run's are
+        // (`task::Set`): they hold about twice the distinct rows, not every entry's list.
+        let mut compact_at = rows.len().max(FLAT_COMPACT_FROM) * 2;
         while let Some(at) = todo.pop() {
+            if rows.len() >= compact_at {
+                rows.sort_unstable();
+                rows.dedup();
+                compact_at = (rows.len() * 2).max(FLAT_COMPACT_FROM);
+            }
             if !seen.insert(at) {
                 if memo.plant() == Plant::FlattenStopsAtRevisit {
                     break;

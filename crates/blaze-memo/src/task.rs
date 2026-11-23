@@ -201,6 +201,72 @@ pub(crate) fn here(kind: &'static Kind, hash: u64, key: *const ()) -> Here {
     if kept { Here::Kept } else { Here::No }
 }
 
+/// Below this many rows a run's list is left as appended until it is taken.
+const SET_COMPACT_FROM: usize = 1 << 10;
+
+/// A run's list of rows ([`Run::reads`], [`Run::callees`]), appended in any order with any
+/// repeats, and sorted and deduplicated whenever it doubled since it last was: so it holds at
+/// most about twice its distinct rows, whatever it was given. A run that replays the same
+/// rows many times (a solved goal's reads replayed at each cache hit, [`replay_taken`] of
+/// nested recorders) appended them all before: one type check of fifteen's slackdb grew a
+/// list to 4 M rows, 288 MiB, of a few distinct ones, and the global heap by 7 GiB in the
+/// 10 s before fifteen's cold build was killed at 84 GiB (bcold40). The sorts cost
+/// O(n log n) in all, as the one at the end did.
+pub(crate) struct Set<T> {
+    rows: Vec<T, Global>,
+    /// The length at which the rows are next compacted.
+    compact_at: usize,
+}
+
+impl<T: Ord + Copy> Set<T> {
+    pub(crate) fn new() -> Set<T> {
+        Set { rows: Vec::new_in(Global), compact_at: SET_COMPACT_FROM }
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, row: T) {
+        self.rows.push(row);
+        self.settle();
+    }
+
+    pub(crate) fn extend<'a>(&mut self, rows: impl IntoIterator<Item = &'a T>)
+    where
+        T: 'a,
+    {
+        self.rows.extend(rows.into_iter().copied());
+        self.settle();
+    }
+
+    #[inline]
+    fn settle(&mut self) {
+        if self.rows.len() >= self.compact_at {
+            self.compact();
+        }
+    }
+
+    #[cold]
+    fn compact(&mut self) {
+        self.rows.sort_unstable();
+        self.rows.dedup();
+        self.compact_at = (self.rows.len() * 2).max(SET_COMPACT_FROM);
+    }
+
+    /// The rows given, sorted and deduplicated; the set is left empty.
+    pub(crate) fn take(&mut self) -> Vec<T, Global> {
+        let mut rows = std::mem::replace(&mut self.rows, Vec::new_in(Global));
+        self.compact_at = SET_COMPACT_FROM;
+        rows.sort_unstable();
+        rows.dedup();
+        rows
+    }
+
+    /// How many rows it holds now, repeats not yet merged among them.
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> usize {
+        self.rows.len()
+    }
+}
+
 pub(crate) struct Run {
     outer: *const Run,
     depth: u32,
@@ -223,10 +289,10 @@ pub(crate) struct Run {
     book: RefCell<Option<Book>>,
     keeping: bool,
     /// The input and boundary rows this run read itself ([`note_fact`], [`pass_on`]).
-    reads: RefCell<Vec<Read, Global>>,
+    reads: RefCell<Set<Read>>,
     /// The entries (not boundaries) this run asked, hit or run: one row each ([`pass_on`]);
     /// their own reads stay with them until a flat list is asked ([`crate::record`]).
-    callees: RefCell<Vec<*const Head, Global>>,
+    callees: RefCell<Set<*const Head>>,
     /// A run of an imaged query: it reads only its home and its home's declared closure.
     imaged: bool,
 }
@@ -308,8 +374,8 @@ impl Run {
             provisional: Cell::new(ptr::null()),
             book: RefCell::new(None),
             keeping: memo.reads() == Reads::Kept,
-            reads: RefCell::new(Vec::new_in(Global)),
-            callees: RefCell::new(Vec::new_in(Global)),
+            reads: RefCell::new(Set::new()),
+            callees: RefCell::new(Set::new()),
             imaged,
         }
     }
@@ -345,8 +411,8 @@ impl Run {
             provisional: Cell::new(ptr::null()),
             book: RefCell::new(None),
             keeping,
-            reads: RefCell::new(Vec::new_in(Global)),
-            callees: RefCell::new(Vec::new_in(Global)),
+            reads: RefCell::new(Set::new()),
+            callees: RefCell::new(Set::new()),
             // A recorder inside an imaged run reads for that run.
             imaged: outer_ref.is_some_and(|it| it.imaged),
         }
@@ -399,16 +465,12 @@ impl Run {
     /// that is two snapshots' reads mixed. (Through callees, the flat list's making refuses
     /// the same: `record::flatten_in`.)
     pub(crate) fn take_reads(&self) -> Taken {
-        let mut reads = std::mem::replace(&mut *self.reads.borrow_mut(), Vec::new_in(Global));
-        reads.sort_unstable();
-        reads.dedup();
+        let reads = self.reads.borrow_mut().take();
         crate::record::one_digest_each(&reads, &|out: &mut dyn fmt::Write| {
             // SAFETY: `key` points at the key `describe` was made for, on this task's stack.
             unsafe { (self.describe)(self.kind, self.key, out) };
         });
-        let mut callees = std::mem::replace(&mut *self.callees.borrow_mut(), Vec::new_in(Global));
-        callees.sort_unstable();
-        callees.dedup();
+        let callees = self.callees.borrow_mut().take();
         Taken { reads, callees }
     }
 
@@ -643,7 +705,7 @@ pub(crate) fn pass_on(memo: &Memo, arena: crate::ArenaId, head: &Head) {
     } else if memo.plant() == Plant::AskCopiesFlatList {
         // The eager lists this replaced: the callee's whole flat list copied into the asker.
         let flat = crate::record::flat_of(memo, head);
-        run.reads.borrow_mut().extend_from_slice(flat);
+        run.reads.borrow_mut().extend(flat);
         crate::counts::rows_replayed(flat.len());
         return;
     } else {
@@ -662,8 +724,8 @@ pub(crate) fn replay_taken(taken: &Taken) {
     if let Some(run) = innermost()
         && run.keeping
     {
-        run.reads.borrow_mut().extend_from_slice(&taken.reads);
-        run.callees.borrow_mut().extend_from_slice(&taken.callees);
+        run.reads.borrow_mut().extend(&taken.reads);
+        run.callees.borrow_mut().extend(&taken.callees);
         crate::counts::rows_replayed(taken.len());
     }
 }

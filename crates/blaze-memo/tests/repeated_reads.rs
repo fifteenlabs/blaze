@@ -1,0 +1,184 @@
+//! A list of reads holds about its distinct rows, whatever was appended to it (2026-11-23):
+//! a run's own list as rows are replayed into it many times over (a solved goal's reads at
+//! each cache hit), and a flat list in the making as it gathers its callees' direct lists,
+//! which repeat each other's rows. Each case measures the global heap the work grew to with a
+//! counting allocator: a list that keeps every row appended grows to tens of MiB here.
+
+#![feature(allocator_api)]
+
+use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
+use blaze_ids::ContentId;
+use blaze_mem::Tag;
+use blaze_memo::{Alone, Config, Database, Fact, Memo, Plant, Read, Reads, record};
+
+/// The system's allocator, counting the bytes live and the most that were.
+struct Counting;
+
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+// SAFETY: every call is the system allocator's, the counts aside.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: the caller's.
+        let at = unsafe { System.alloc(layout) };
+        if !at.is_null() {
+            let live = LIVE.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
+            PEAK.fetch_max(live, Ordering::Relaxed);
+        }
+        at
+    }
+
+    unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
+        LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
+        // SAFETY: the caller's.
+        unsafe { System.dealloc(at, layout) }
+    }
+
+    unsafe fn realloc(&self, at: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        // SAFETY: the caller's.
+        let moved = unsafe { System.realloc(at, layout, size) };
+        if !moved.is_null() {
+            LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
+            let live = LIVE.fetch_add(size, Ordering::Relaxed) + size;
+            PEAK.fetch_max(live, Ordering::Relaxed);
+        }
+        moved
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+/// One case measures at a time: the counts are the process's.
+static MEASURING: Mutex<()> = Mutex::new(());
+
+/// What `work` grew the global heap to, past what was live before it, and its value.
+fn grown<T>(work: impl FnOnce() -> T) -> (usize, T) {
+    let _alone = MEASURING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let before = LIVE.load(Ordering::Relaxed);
+    PEAK.store(before, Ordering::Relaxed);
+    let value = work();
+    (PEAK.load(Ordering::Relaxed).saturating_sub(before), value)
+}
+
+struct Db {
+    memo: Memo,
+}
+
+impl Database for Db {
+    fn memo(&self) -> &Memo {
+        &self.memo
+    }
+}
+
+fn db() -> Db {
+    let mut builder = Memo::builder(Config {
+        arenas: 1,
+        reads: Reads::Kept,
+        flight: Arc::new(Alone::new()),
+        cap_bytes: u64::MAX,
+        plant: Plant::None,
+    });
+    builder.arena(0, Tag::Query);
+    Db { memo: builder.build() }
+}
+
+fn fact(n: u32) -> Fact {
+    Fact {
+        id: ContentId::of("blaze-memo repeated reads test fact", &n.to_le_bytes()),
+        digest: ContentId::of("blaze-memo repeated reads test digest", &n.to_le_bytes()),
+    }
+}
+
+/// Distinct facts a case reads.
+const FACTS: u32 = 64;
+/// How many times a case reads each.
+const TIMES: u32 = 20_000;
+/// The most a case may grow the heap: a few times the distinct rows, nowhere near the
+/// `FACTS * TIMES` rows (88 MiB of `Read`s) appended.
+const MOST: usize = 4 << 20;
+
+fn read_each_many_times(db: &Db) {
+    for _ in 0..TIMES {
+        for n in 0..FACTS {
+            blaze_memo::read(db.memo(), fact(n));
+        }
+    }
+}
+
+#[blaze_memo::tracked(returns(copy))]
+fn replays(db: &dyn Database, salt: u32) -> u32 {
+    for _ in 0..TIMES {
+        for n in 0..FACTS {
+            blaze_memo::read(db.memo(), fact(n));
+        }
+    }
+    salt
+}
+
+#[blaze_memo::tracked(returns(copy))]
+fn leaf(db: &dyn Database, at: u32) -> u32 {
+    for n in 0..512 {
+        blaze_memo::read(db.memo(), fact(n));
+    }
+    at
+}
+
+/// Records `work` and checks it read the facts `0..facts`, each once.
+fn recorded_facts(db: &Db, facts: u32, work: impl FnOnce()) -> usize {
+    let ((), rows) = record(db.memo(), work).expect("the recorder is on");
+    let listed: std::collections::BTreeSet<Fact> = rows
+        .iter()
+        .map(|row| match row {
+            Read::Input { fact, .. } => *fact,
+            Read::Query { .. } => panic!("no boundary was asked, yet {row:?} is listed"),
+        })
+        .collect();
+    assert_eq!(listed, (0..facts).map(fact).collect(), "the facts read are listed");
+    assert_eq!(rows.len(), facts as usize, "each fact read listed once");
+    rows.len()
+}
+
+/// The rows a recorded piece of work reads are merged as they come: 1.28 M reads of 64
+/// facts keep 64 rows (and a few times as many while they come), not 1.28 M.
+#[test]
+fn a_recorders_list_of_one_fact_read_many_times_holds_it_about_once() {
+    let db = db();
+    let (bytes, _) = grown(|| recorded_facts(&db, FACTS, || read_each_many_times(&db)));
+    assert!(bytes <= MOST, "{bytes} bytes of heap for {FACTS} facts read {TIMES} times each: at most {MOST}");
+}
+
+/// The same within a query's run, whose own list is kept with its entry.
+#[test]
+fn a_runs_list_of_one_fact_read_many_times_holds_it_about_once() {
+    let db = db();
+    let (bytes, _) = grown(|| recorded_facts(&db, FACTS, || _ = replays(&db, 1)));
+    assert!(bytes <= MOST, "{bytes} bytes of heap for a run's {FACTS} facts read {TIMES} times each: at most {MOST}");
+}
+
+/// A flat list gathered from 4,000 entries that each read the same 512 facts merges their
+/// rows as it goes: it holds 512 rows (and a few times as many), not 2 M.
+#[test]
+fn a_flat_list_of_entries_that_read_the_same_facts_holds_each_about_once() {
+    const LEAVES: u32 = 4_000;
+    let db = db();
+    for at in 0..LEAVES {
+        leaf(&db, at);
+    }
+    let (bytes, _) = grown(|| {
+        recorded_facts(&db, 512, || {
+            for at in 0..LEAVES {
+                leaf(&db, at);
+            }
+        })
+    });
+    assert!(bytes <= MOST, "{bytes} bytes of heap to flatten {LEAVES} entries of the same 512 facts: at most {MOST}");
+}
