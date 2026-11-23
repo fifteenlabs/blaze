@@ -696,6 +696,7 @@ impl Steps for Real {
                     &mut deps,
                 )?;
                 let end = BuildEnd::new(lowered.crates(), job.graph.len(), input.kind != JobKind::Check);
+                let swap = Box::new(Swap::of(&input.config.invocation.env, fresh).map_err(Failed::Error)?); // alloc: once a job
                 let writer = UnitWriter {
                     walks,
                     session,
@@ -712,6 +713,7 @@ impl Steps for Real {
                     broken: false,
                     retractions,
                     end,
+                    swap,
                 };
                 Ok((writer, puts, misses))
             },
@@ -1244,6 +1246,176 @@ pub struct UnitWriter {
     retractions: u64,
     /// What the build's end lets go of its front end, told as its units compile ([`BuildEnd`]).
     end: BuildEnd,
+    /// The finished dependencies to serve from their images mid-build ([`Swap`]), boxed: the
+    /// writer travels in a job's closure, which a pool cell bounds at 2 KiB.
+    swap: Box<Swap>,
+}
+
+/// The variable that sets how many GiB the arenas of finished, still lowered dependencies hold
+/// before a build serves them from their images ([`Swap`]): a whole number, `off` for never,
+/// `0` for each crate as soon as it is finished.
+pub(crate) const SERVE_FINISHED: &str = "BLAZE_SERVE_FINISHED_GIB";
+
+/// [`SERVE_FINISHED`]'s value when unset.
+const SERVE_FINISHED_GIB: usize = 4;
+
+/// Serving finished dependencies from their images mid-build, so what the front end holds of
+/// them goes down to their images once nothing still to compile needs more.
+///
+/// Every arena of a crate declares a borrow of each of its dependencies', and a commit that
+/// drops an arena drops every arena that borrows it (`blaze_memo::Memo::next`): a finished
+/// crate's arena can't go while a dependent's stays. What is sound is a commit that gives the
+/// finished crates their images, which makes their arenas (served, read in place from the
+/// image's pages) and every dependent's (lowered again as asked) again. A commit needs the
+/// front end exclusive, so it is a write of the job: the tasks posted since it was asked wait
+/// for it, and it runs once those in flight are done.
+///
+/// So it is asked only when it pays: the arenas of the finished, still lowered sealed crates
+/// hold at least [`SERVE_FINISHED`] GiB and at least as much as every other arena together,
+/// and units are left to compile. Fifteen's cold build held ~55 GiB at 8,000 of 9,911 units,
+/// most of it finished dependencies, and was killed at 84 GiB by the last units' own work
+/// (bcold52, bcold55, bcold56).
+struct Swap {
+    /// Bytes the finished crates' arenas hold before a swap is asked; `None` never asks one.
+    floor: Option<usize>,
+    /// Sealed crates every unit of which compiled, still lowered, by key.
+    finished: Vec<base_db::CrateKey, std::alloc::Global>,
+    /// Whether a swap is asked: the job's writer is waiting for it ([`Writer::waiting`]).
+    due: bool,
+    /// How many swaps this job made.
+    made: u32,
+}
+
+impl Swap {
+    /// The swap of a job whose `env` is the request's and whose front end was lowered anew
+    /// (`fresh`): a front end kept from an earlier build swaps nothing, so an edit's build
+    /// spends no write on it (its finished crates were served by the build that lowered it).
+    fn of(env: &[(String, String)], fresh: bool) -> Result<Swap, ApiError> {
+        let floor = match env.iter().rev().find(|(name, _)| name == SERVE_FINISHED).map(|(_, value)| value.as_str()) {
+            None => Some(SERVE_FINISHED_GIB << 30),
+            Some("off") => None,
+            Some(value) => match value.parse::<usize>() {
+                Ok(gib) => Some(gib << 30),
+                Err(_) => {
+                    // alloc: error path
+                    let what = format!(
+                        "{SERVE_FINISHED}={value} is not a value blaze takes: a whole number of GiB the arenas of finished \
+                         dependencies hold before they are served from their images, or `off`"
+                    );
+                    return Err(ApiError::new(what, None));
+                }
+            },
+        };
+        let floor = floor.filter(|_| fresh);
+        Ok(Swap { floor, finished: Vec::new_in(std::alloc::Global), due: false, made: 0 })
+    }
+
+    /// Notes sealed crate `key` finished, `left` units of the build still to compile, and asks a
+    /// swap when the finished crates' arenas hold what the type's doc says.
+    fn finished(&mut self, db: &base_db::Db, key: base_db::CrateKey, left: usize) {
+        use blaze_memo::Id as _;
+        let Some(floor) = self.floor else { return };
+        self.finished.push(key);
+        if self.due || left == 0 {
+            return;
+        }
+        let memo = blaze_memo::Database::memo(db);
+        let finished: usize = self
+            .finished
+            .iter()
+            .filter_map(|&key| db.crate_at(key))
+            .filter_map(|krate| memo.held_in(krate.gid().arena()))
+            .sum();
+        let all = memo.held();
+        // A floor of 0 serves each crate as soon as it is finished, whatever the others hold:
+        // a test's setting, a swap a crate.
+        if finished >= floor && (floor == 0 || finished.saturating_mul(2) >= all) {
+            self.due = true;
+            crate::serve::said::logged!(INFO,
+                "blaze serve: finished dependencies to be served from their images: {} crates, their arenas {:.2} GiB of {:.2} GiB, {left} units left",
+                self.finished.len(),
+                finished as f64 / f64::from(1 << 30),
+                all as f64 / f64::from(1 << 30),
+            );
+        }
+    }
+}
+
+/// Serves `swap`'s finished crates from their images (the write [`Swap`] asks): stores each
+/// one's image ([`deps::store_finished`]), then serves their units ([`deps::serve`]), whose
+/// commit makes their arenas and their dependents' again. A store that fails leaves the front
+/// end as it was: said, and those crates stay lowered. A serve that fails has left the front
+/// end partly served: the writer's own error, as [`serve_written`]'s.
+fn swap_finished(
+    lowered: &mut Lowered,
+    job: &Job,
+    session: &mut deps::Session,
+    kept: &mut Option<deps::Kept>,
+    swap: &mut Swap,
+) -> Result<(), ApiError> {
+    use blaze_memo::Id as _;
+    let finished = std::mem::replace(&mut swap.finished, Vec::new_in(std::alloc::Global));
+    let Some(served) = kept.as_ref() else { return Ok(()) };
+    let started = blaze_profile::clock::mono_ns();
+    let held = |lowered: &Lowered, keys: &[base_db::CrateKey]| -> (usize, usize) {
+        let db = lowered.db();
+        let memo = blaze_memo::Database::memo(db);
+        let of: usize = keys
+            .iter()
+            .filter_map(|&key| db.crate_at(key))
+            .filter_map(|krate| memo.held_in(krate.gid().arena()))
+            .sum();
+        (of, memo.held())
+    };
+    let (before_of, before_all) = held(lowered, &finished);
+    let span = tracing::info_span!(
+        target: "blaze",
+        "finished dependencies served from their images",
+        crates = finished.len(),
+        written = tracing::field::Empty,
+        refused = tracing::field::Empty,
+    );
+    let _span = span.enter();
+    let stored = match cancellable(|| deps::store_finished(lowered, served, session, &finished)) {
+        Ok(Ok(stored)) => stored,
+        Ok(Err(error)) => {
+            crate::serve::said::logged!(WARN,
+                "blaze serve: finished dependencies stay lowered: their images were not written: {}",
+                error.what
+            );
+            return Ok(());
+        }
+        Err(Failed::Again) => return Err(ApiError::new("storing the finished dependencies' images was cancelled", None)),
+        Err(Failed::Error(error)) => return Err(error),
+    };
+    span.record("written", stored.written.len() as u64);
+    span.record("refused", stored.refused.len() as u64);
+    let stored_ns = blaze_profile::clock::mono_ns();
+    if stored.written.is_empty() {
+        return Ok(());
+    }
+    let units: Vec<u32> = (0..job.graph.len())
+        .filter(|&unit| job.crates.key(unit).is_some_and(|key| stored.written.binary_search(&key).is_ok()))
+        .map(|unit| unit as u32)
+        .collect(); // alloc: once per swap, the units of the crates served
+    deps::serve(lowered, job, &units, session, kept)?;
+    swap.made += 1;
+    let (after_of, after_all) = held(lowered, &stored.written);
+    let gib = |bytes: usize| bytes as f64 / f64::from(1 << 30);
+    let secs = |ns: i64| ns as f64 / 1e9;
+    crate::serve::said::logged!(INFO,
+        "blaze serve: finished dependencies served from their images (swap {}): {} crates served, {} stay lowered; their arenas {:.2} -> {:.2} GiB, all arenas {:.2} -> {:.2} GiB; images written in {:.1} s, served in {:.1} s",
+        swap.made,
+        stored.written.len(),
+        stored.refused.len(),
+        gib(before_of),
+        gib(after_of),
+        gib(before_all),
+        gib(after_all),
+        secs(stored_ns - started),
+        secs(blaze_profile::clock::mono_ns() - stored_ns),
+    );
+    Ok(())
 }
 
 /// How many units of each crate have not compiled yet in a build: which crate a unit's compile
@@ -1300,6 +1472,8 @@ struct BuildEnd {
     compiled: Vec<bool>,
     /// Each crate's units whose compile has not ended yet.
     open: Finishing<base_db::CrateKey>,
+    /// How many units' compiles have not ended yet.
+    left: usize,
     /// Whether the build compiles code: none for a check.
     compiles: bool,
 }
@@ -1317,6 +1491,7 @@ impl BuildEnd {
             kept: vec![false; units],     // alloc: a flag a unit, once per build
             compiled: vec![false; units], // alloc: a flag a unit, once per build
             open,
+            left: units,
             compiles,
         }
     }
@@ -1331,6 +1506,7 @@ impl BuildEnd {
         if std::mem::replace(compiled, true) {
             return None;
         }
+        self.left -= 1;
         let finished = self.open.compiled(self.of[unit]?);
         finished.filter(|_| self.compiles)
     }
@@ -1450,7 +1626,7 @@ impl Writer<Real> for UnitWriter {
     }
 
     fn waiting(&self) -> bool {
-        !self.runs.is_empty() || !self.macros.is_empty() || !self.msls.is_empty()
+        !self.runs.is_empty() || !self.macros.is_empty() || !self.msls.is_empty() || self.swap.due
     }
 
     fn idle(&self) -> bool {
@@ -1482,8 +1658,15 @@ impl Writer<Real> for UnitWriter {
         if krate.data(db).origin.is_local() {
             return;
         }
-        let _span = tracing::info_span!(target: "blaze", "solver caches of a finished crate let go").entered();
-        hir::evict::drop_crates_after_store(db, &[krate], false);
+        {
+            let _span = tracing::info_span!(target: "blaze", "solver caches of a finished crate let go").entered();
+            hir::evict::drop_crates_after_store(db, &[krate], false);
+        }
+        // A sealed crate's image is what a build's end writes ([`hir_def::deps::Which::Sealed`]):
+        // one finished is served from it once its arena's bytes pay for the commit ([`Swap`]).
+        if hir_def::deps::sealed(db, krate) {
+            self.swap.finished(db, key, self.end.left);
+        }
     }
 
     /// The writes asked for since the last apply, as three changes, each one maintenance pass
@@ -1498,6 +1681,17 @@ impl Writer<Real> for UnitWriter {
             return Ok(true);
         }
         let Some(lowered) = Arc::get_mut(&mut self.front) else { return Ok(false) };
+        // Finished dependencies served from their images first ([`Swap`]): the runs and loads
+        // below are applied over what that commit left, as over any earlier write's.
+        if std::mem::take(&mut self.swap.due) {
+            if let Err(error) = swap_finished(lowered, &self.job, &mut self.session, &mut self.deps, &mut self.swap) {
+                self.broken = true;
+                return Err(error);
+            }
+            if self.runs.is_empty() && self.macros.is_empty() && self.msls.is_empty() {
+                return Ok(true);
+            }
+        }
         self.ready.clear();
         // alloc: once an apply, the units it writes, named on its `maintain` span
         let touched: Vec<u32> = self

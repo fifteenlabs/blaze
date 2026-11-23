@@ -544,6 +544,14 @@ impl Memo {
         self.ran.load(Ordering::Relaxed)
     }
 
+    /// Bytes arena `arena` holds (its entries, trie, read lists and interned values), `None`
+    /// where this snapshot does not hold that arena (a dead id): what a driver weighs one
+    /// crate's arena by, to choose when serving it from its image is worth what that commit
+    /// drops.
+    pub fn held_in(&self, arena: ArenaId) -> Option<usize> {
+        self.try_slot(arena).map(Slot::held)
+    }
+
     /// Bytes the arenas hold, the spill table's included.
     pub fn held(&self) -> usize {
         self.slots.iter().flatten().map(|slot| slot.held()).sum::<usize>() + self.spill.held()

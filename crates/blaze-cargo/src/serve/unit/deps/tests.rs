@@ -538,3 +538,12 @@ fn a_first_build_notes_its_steps_alone() {
          lowering 0 hit, 3 ran, 0 refused"
     );
 }
+
+/// Bytes of what the mid-build stores of `session` made and the loop has not been handed yet
+/// (`Images::made`): the finished crates' images, def map pages, read-filing slots, impl tables
+/// and kept roots, as the serve after them reads them.
+pub(crate) fn made_bytes(session: &super::Session) -> usize {
+    let images = &*session.images;
+    let made = images.made.pin();
+    images.puts.by_key.pin().iter().filter(|(key, _)| made.contains_key(*key)).map(|(_, (_, bytes))| bytes.len()).sum()
+}

@@ -2085,6 +2085,12 @@ struct MemFront {
 /// a build lowers them; a unit no other depends on is a root. Each registry package is checked
 /// to be reached only and each path package to be checked whole, as the test means them.
 fn front_of(pkgs: &[MemPkg<'_>]) -> MemFront {
+    front_sealed(pkgs, |_| false)
+}
+
+/// [`front_of`], with each package `sealed` says pinned as a build's planner pins it
+/// (`compile::pins`): a registry package and those under it, whose arenas the lowering seals.
+fn front_sealed(pkgs: &[MemPkg<'_>], sealed: impl Fn(&MemPkg<'_>) -> bool) -> MemFront {
     use blaze_units::query::{BuildConfig, Command, Invocation, Mount, Origin};
     let tree = blaze_query::MemTree::default();
     let paths: Vec<(String, String)> = pkgs
@@ -2194,7 +2200,10 @@ fn front_of(pkgs: &[MemPkg<'_>]) -> MemFront {
         files: &tree,
         root: view,
         host_cpu: None,
-        sealed: &blaze_lower::unsealed(&units),
+        sealed: &pkgs
+            .iter()
+            .map(|pkg| sealed(pkg).then(|| ContentId::of("blaze test pin", pkg.name.as_bytes())))
+            .collect::<Vec<_>>(),
     }, blaze_item_hash::reads::mark_boundaries, blaze_memo::Reads::Kept)
     .unwrap();
     MemFront { lowered, units }
@@ -4413,4 +4422,137 @@ fn a_scripts_run_is_sized_by_the_source_its_package_holds_outside_its_rust_targe
     let mut none = units.clone();
     none.packages[0].id = "another".to_owned();
     assert_eq!(super::native_source_bytes(&none.graph.units[1], &none), 0, "no package: 0");
+}
+
+/// What [`finished_front`]'s `dep` is: many bodies to lower, infer and borrow check, a generic
+/// function and a trait with an impl its dependent instantiates.
+fn finished_dep() -> String {
+    let mut lib = String::from(
+        "#![no_std]\npub struct Pair { pub a: u32, pub b: u32 }\npub trait Sum { fn sum(&self) -> u32; }\n\
+         impl Sum for Pair { fn sum(&self) -> u32 { self.a + self.b } }\n\
+         pub fn both<T: Copy>(x: T) -> (T, T) { (x, x) }\n",
+    );
+    for at in 0..2000 {
+        lib.push_str(&format!(
+            "pub fn f{at}(x: u32) -> u32 {{ let p = Pair {{ a: x, b: {at} }}; let (l, r) = both(p.a); l + r + p.sum() }}\n"
+        ));
+    }
+    lib
+}
+
+/// `app` (unit 0, a path package) on the registry package `dep` (unit 1) on minicore (unit 2),
+/// both registry packages sealed as a build's planner pins them.
+fn finished_front(app: &str, dep: &str) -> blaze_lower::Lowered {
+    let mini =
+        test_utils::MiniCore::from_flags(MINI.iter().copied()).source_code(test_utils::MiniCore::RAW_SOURCE);
+    let pkgs = [
+        MemPkg { name: "app", path: true, lib: app, deps: &[(1, "dep"), (2, "core")] },
+        MemPkg { name: "dep", path: false, lib: dep, deps: &[(2, "core")] },
+        MemPkg { name: "mini", path: false, lib: &mini, deps: &[] },
+    ];
+    let mut lowered = front_sealed(&pkgs, |pkg| !pkg.path).lowered;
+    let mut edit = lowered.served_db().edit();
+    blaze_item_hash::identity::give_build(&mut edit, super::deps::front_end().unwrap());
+    _ = edit.commit();
+    lowered
+}
+
+/// What an arena holds once anything is in it: its lanes' first blocks (`blaze_memo`'s arena
+/// takes whole blocks), whatever its entries' bytes.
+const ARENA_FIRST_BLOCKS: usize = 2 << 20;
+
+/// The inference, MIR and borrow check of every body of unit `unit`'s crate.
+fn ask_bodies_of(lowered: &blaze_lower::Lowered, unit: usize) -> usize {
+    use hir_ty::db::HirDatabase as _;
+    let db = lowered.db();
+    let krate = lowered.krate(unit).unwrap();
+    blaze_memo::attach(db, || {
+        let bodies = hir_def::nameres::demand::crate_body_owners(db, krate);
+        for &def in &bodies {
+            let _ = hir_ty::InferenceResult::of(db, def);
+            let _ = db.mir_body(hir_ty::InferBodyId::DefWithBodyId(def));
+            let _ = hir_ty_borrowck::borrowck(db, def);
+        }
+        bodies.len()
+    })
+}
+
+/// Bytes the arena of unit `unit`'s crate holds in `lowered`'s snapshot.
+fn arena_bytes(lowered: &blaze_lower::Lowered, unit: usize) -> usize {
+    use blaze_memo::Id as _;
+    let db = lowered.db();
+    let krate = lowered.krate(unit).unwrap();
+    blaze_memo::Database::memo(db).held_in(krate.gid().arena()).expect("the crate's arena is held")
+}
+
+const FINISHED_APP: &str = "#![no_std]\npub fn caller(x: u32) -> u32 { use dep::Sum; let p = dep::Pair { a: x, b: 2 }; dep::f7(x) + dep::both(x).1 + p.sum() }\n";
+
+/// A sealed dependency every unit of which compiled is served from the image a mid-build store
+/// writes of it (`deps::store_finished`, then the serve of its units: what a job's writer does
+/// once the finished crates' arenas hold enough, `unit::Swap`): its arena goes from what its
+/// lowered bodies held to about its image's size, and stays there while its dependent is
+/// checked, and the dependent's inference and MIR are those of a database that never served
+/// it. Without the store the serve finds no image and the crate stays lowered; without
+/// `Lowered::forget` the serve does not ask the store for a crate it holds lowered.
+#[test]
+fn a_finished_dependency_is_served_from_the_image_written_mid_build_and_lets_go_of_its_bodies() {
+    let mut sim = blaze_core::sim::Sim::new(5, blaze_core::sim::Faults::default());
+    let store = super::deps::tests::opened(&mut sim);
+    super::deps::tests::as_task(&mut sim, || {
+        let reader = store.reader();
+        let macros = super::deps::tests::no_macros();
+        let build = super::deps::front_end().unwrap();
+        let mode = hir_def::deps::Mode::Serve;
+        let dep_lib = finished_dep();
+        let mut lowered = finished_front(FINISHED_APP, &dep_lib);
+        let mut session = super::deps::session(&lowered, &reader, &stores_of(&reader), &macros, &[]).unwrap();
+        let crates = [lowered.krate(0).unwrap(), lowered.krate(1).unwrap()];
+        let dep_key = crates[1].key(lowered.db());
+        assert!(hir_def::deps::sealed(lowered.db(), crates[1]), "`dep` is pinned, so sealed");
+        let served = super::deps::images(&mut lowered, &crates, build, &mut session, mode)
+            .unwrap()
+            .expect("a cold front end keys its crates");
+        assert_eq!(served.hits, Vec::new(), "a cold store");
+        let kept = super::deps::Kept { served, mode };
+        // `dep`'s units compiled: its bodies inferred, lowered to MIR and borrow checked.
+        let bodies = ask_bodies_of(&lowered, 1);
+        assert!(bodies >= 2000, "{bodies} bodies");
+        let lowered_bytes = arena_bytes(&lowered, 1);
+
+        let stored = super::deps::store_finished(&lowered, &kept, &mut session, &[dep_key]).unwrap();
+        assert_eq!(&stored.written[..], &[dep_key], "refused: {:?}", stored.refused);
+        let image_bytes = super::deps::tests::made_bytes(&session);
+        assert!(image_bytes > 0, "the image is held for the serve");
+        let crates = [lowered.krate(0).unwrap(), lowered.krate(1).unwrap()];
+        let again = super::deps::images(&mut lowered, &crates, build, &mut session, mode)
+            .unwrap()
+            .expect("`dep`'s key is forgotten, so it is walked again");
+        assert_eq!(again.hits, [dep_key], "`dep` is read from the image just written");
+        assert!(hir_def::deps::is_served(lowered.db(), lowered.krate(1).unwrap()));
+        let served_bytes = arena_bytes(&lowered, 1);
+
+        // Its dependent checked over it.
+        assert_eq!(ask_bodies_steps(&lowered), 1, "`app` has one body");
+        let checked_bytes = arena_bytes(&lowered, 1);
+        let steps = steps_of(&lowered, "caller");
+        assert!(steps.iter().all(Option::is_some), "`caller` is inferred and lowered: {steps:?}");
+        eprintln!(
+            "dep arena: lowered {lowered_bytes} B, served {served_bytes} B, after app's check {checked_bytes} B; image {image_bytes} B"
+        );
+        assert!(
+            checked_bytes * 8 < lowered_bytes,
+            "served, `dep`'s arena holds {checked_bytes} B after its dependent's check, of the {lowered_bytes} B it held lowered"
+        );
+        assert!(
+            checked_bytes <= 2 * image_bytes + ARENA_FIRST_BLOCKS,
+            "served, `dep`'s arena holds {checked_bytes} B, about its image's {image_bytes} B"
+        );
+
+        // The oracle: a database of the same tree that never served `dep`.
+        let fresh = finished_front(FINISHED_APP, &dep_lib);
+        let _fresh = super::deps::session(&fresh, &reader, &stores_of(&reader), &macros, &[]).unwrap();
+        ask_bodies_steps(&fresh);
+        assert_eq!(steps, steps_of(&fresh, "caller"), "`caller` over the served `dep` is `caller` over the lowered one");
+        drop((session, lowered));
+    });
 }

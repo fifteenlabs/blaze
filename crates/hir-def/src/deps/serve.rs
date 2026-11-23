@@ -242,6 +242,15 @@ impl Default for StoredOf {
     }
 }
 
+impl StoredOf {
+    /// Notes `crates` written, by a [`store`] of another [`Served`] cut from the one this is
+    /// of (a driver that stores some crates mid-build): a later store of this serve writes
+    /// none of them again.
+    pub fn note(&self, crates: impl IntoIterator<Item = CrateKey>) {
+        self.0.lock().extend(crates);
+    }
+}
+
 /// Why [`store`] wrote no image of a crate. Each is an input the key and the reads do not
 /// cover, so the image would be served where the crate resolves otherwise.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -579,6 +588,17 @@ impl Lowered {
         self.nonce == Some(db.nonce())
             && !super::is_served(db, krate)
             && self.by_key.get(&krate.key(db)) == Some(&krate)
+    }
+
+    /// Lets go of what is noted of `crates`: the next [`serve_keeping`] asks the store for each
+    /// as for a crate with no arena noted, and gives it the image it finds, which makes its
+    /// arena and every dependent's again (the R3 switch the type's doc names). What a driver
+    /// that has stored a crate's image and is done with its lowered state calls, so the crate
+    /// is read from that image from then on, its arena's lowered memo let go.
+    pub fn forget(&mut self, crates: impl IntoIterator<Item = CrateKey>) {
+        for key in crates {
+            self.by_key.remove(&key);
+        }
     }
 }
 
