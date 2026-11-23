@@ -599,9 +599,10 @@ pub struct Options {
     pub without: Without,
     /// The premises of every request slot this daemon writes ([`Premises`]).
     pub premises: Premises,
-    /// What the link images kept between links may hold together
-    /// ([`super::job::kept::budget`] of the daemon's memory, [`super::job::kept::limit`]).
-    pub kept_images: u64,
+    /// The memory the daemon may hold ([`super::job::kept::limit`]): the link images kept
+    /// between links hold a part of it together ([`super::job::kept::budget`]), and a build
+    /// past half of it serves its finished dependencies from their images (`unit::Swap`).
+    pub memory: u64,
     /// Its grace when it exits once no connection holds it ([`super::unheld`],
     /// `BLAZE_DAEMON_EXIT_UNHELD`): it stops itself once no client or launcher connection was
     /// open for this long. `None` exits only as [`super::idle::exit_due`] says, or when told.
@@ -1955,7 +1956,7 @@ impl<D: Driver, S: Steps> Daemon<D, S> {
             slots: format!("/{state}/slots"),
             premises: options.premises.clone(), // clone: the jobs' own copy, once a start
             stores,
-            kept_images: options.kept_images,
+            memory: options.memory,
         })
         .map_err(|error| format!("the jobs' tables: {error}"))?;
         // The front end's carry sessions the journal marks: each checkout's next build opens

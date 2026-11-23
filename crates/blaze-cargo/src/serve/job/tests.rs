@@ -36,7 +36,7 @@ fn setup(runs: u64, runs_end: u64) -> Setup {
         slots: "/s/slots".into(),
         premises: crate::serve::daemon::Premises { engine: "/s/blaze-engine".into(), library: None },
         stores: stores(),
-        kept_images: 1 << 30,
+        memory: 32 << 30,
     }
 }
 

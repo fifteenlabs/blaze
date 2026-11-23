@@ -347,8 +347,10 @@ pub struct Setup {
     /// The daemon's two stores as its tasks read them, with no pool: each read is one direct
     /// read into the reading task's frame ([`super::direct`]). Every job's input lends it.
     pub stores: Arc<super::direct::Stores>,
-    /// What the link images kept between links may hold together ([`kept::budget`]).
-    pub kept_images: u64,
+    /// The memory the daemon may hold ([`kept::limit`]): the link images kept between links
+    /// hold a part of it together ([`kept::budget`]), and a build past half of it serves its
+    /// finished dependencies from their images (`unit::Swap`).
+    pub memory: u64,
 }
 
 /// Every fetch of a batch that failed (`failed`, places in `fetches`), as one error: each
@@ -5035,7 +5037,7 @@ impl<S: Steps> Jobs<S> {
         let run_slots = bits.min(RUN_SLOT_BITS);
         let own = Tagged::new(OWN_SLOT_BITS, OWN_GENERATION_BITS, MemTag::Io)?;
         let runs = Tagged::new(run_slots, bits - run_slots, MemTag::Usercode)?;
-        let paths = Paths::new(setup.kept_images);
+        let paths = Paths::new(kept::budget(setup.memory));
         Ok(Jobs {
             setup,
             asked: Vec::new(), // alloc: none until the session asks
@@ -7694,6 +7696,7 @@ impl<S: Steps> Jobs<S> {
             packs: super::packs::of_request(cargo.is_none_or(|it| it.prebuilt)),
             body_marks,
             reads: Arc::clone(&self.setup.stores), // clone: a refcount, once per view
+            memory: self.setup.memory,
         };
         // Asked as the view is lowered, so it is in by the time the units are built.
         job.look = w.std.look_again(w.effects);

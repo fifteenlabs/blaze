@@ -212,6 +212,9 @@ pub struct JobInput {
     /// frame, or a map of a value kept as a file of its own, with no pool between
     /// ([`super::direct`]). The daemon's one, lent to every job.
     pub reads: Arc<super::direct::Stores>,
+    /// The memory the daemon may hold (`job::kept::limit`): a build past half of it serves its
+    /// finished dependencies from their images whatever else the arenas hold (`unit::Swap`).
+    pub memory: u64,
 }
 
 /// The result of a task that jobs share (one node of the plane by its key, single-flighted:

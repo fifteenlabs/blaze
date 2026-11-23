@@ -696,7 +696,7 @@ impl Steps for Real {
                     &mut deps,
                 )?;
                 let end = BuildEnd::new(lowered.crates(), job.graph.len(), input.kind != JobKind::Check);
-                let swap = Box::new(Swap::of(&input.config.invocation.env, fresh).map_err(Failed::Error)?); // alloc: once a job
+                let swap = Box::new(Swap::of(&input.config.invocation.env, fresh, input.memory).map_err(Failed::Error)?); // alloc: once a job
                 let writer = UnitWriter {
                     walks,
                     session,
@@ -1270,9 +1270,21 @@ const SERVE_FINISHED_GIB: usize = 4;
 /// front end exclusive, so it is a write of the job: the tasks posted since it was asked wait
 /// for it, and it runs once those in flight are done.
 ///
-/// So it is asked only when it pays: the arenas of the finished, still lowered sealed crates
-/// hold at least [`SERVE_FINISHED`] GiB and at least as much as every other arena together,
-/// and units are left to compile. Fifteen's cold build held ~55 GiB at 8,000 of 9,911 units,
+/// So it is asked only when it pays ([`Swap::pays`]): the arenas of the finished, still lowered
+/// sealed crates hold at least [`SERVE_FINISHED`] GiB, units are left to compile, and either
+/// those arenas hold at least as much as every other arena together, or the daemon holds at
+/// least half the memory it may ([`JobInput::memory`]). The first is a swap that frees more than
+/// it throws away: every arena it remakes is one of the crates still compiling, lowered again as
+/// asked. The second is a swap that throws away more: late in a build the crates still
+/// compiling are the biggest (turso_core, gpui, tdlib-rs, slackdb), so the first never holds
+/// again, and fifteen's cold build made one swap at ~4,450 units and was killed at 84 GiB at
+/// 8,333 with 21 GiB of arenas (bcold57; bcold58's census: 5.3 GiB finished against 7.6 GiB
+/// still compiling at 15.5 GiB of arenas). Past half its memory, the work lowered again costs
+/// the build less than the memory it holds: with this rule bcold60 swapped at 29, 48.8 and 52.5
+/// GiB and held 55.6 GiB at 8,115 units (bcold57: ~67 at 7,831). What it cannot let go of is a
+/// served crate whose generic bodies later units instantiate: an image holds no bodies, so
+/// they are lowered again in its arena (turso_core 2.23 GiB lowered, 2.99 served by 546 units
+/// left, diesel 1.54). Fifteen's cold build held ~55 GiB at 8,000 of 9,911 units,
 /// most of it finished dependencies, and was killed at 84 GiB by the last units' own work
 /// (bcold52, bcold55, bcold56).
 struct Swap {
@@ -1284,13 +1296,15 @@ struct Swap {
     due: bool,
     /// How many swaps this job made.
     made: u32,
+    /// The memory the daemon may hold ([`JobInput::memory`]).
+    memory: u64,
 }
 
 impl Swap {
     /// The swap of a job whose `env` is the request's and whose front end was lowered anew
     /// (`fresh`): a front end kept from an earlier build swaps nothing, so an edit's build
     /// spends no write on it (its finished crates were served by the build that lowered it).
-    fn of(env: &[(String, String)], fresh: bool) -> Result<Swap, ApiError> {
+    fn of(env: &[(String, String)], fresh: bool, memory: u64) -> Result<Swap, ApiError> {
         let floor = match env.iter().rev().find(|(name, _)| name == SERVE_FINISHED).map(|(_, value)| value.as_str()) {
             None => Some(SERVE_FINISHED_GIB << 30),
             Some("off") => None,
@@ -1307,7 +1321,7 @@ impl Swap {
             },
         };
         let floor = floor.filter(|_| fresh);
-        Ok(Swap { floor, finished: Vec::new_in(std::alloc::Global), due: false, made: 0 })
+        Ok(Swap { floor, finished: Vec::new_in(std::alloc::Global), due: false, made: 0, memory })
     }
 
     /// Notes sealed crate `key` finished, `left` units of the build still to compile, and asks a
@@ -1327,17 +1341,27 @@ impl Swap {
             .filter_map(|krate| memo.held_in(krate.gid().arena()))
             .sum();
         let all = memo.held();
-        // A floor of 0 serves each crate as soon as it is finished, whatever the others hold:
-        // a test's setting, a swap a crate.
-        if finished >= floor && (floor == 0 || finished.saturating_mul(2) >= all) {
+        let resident = crate::raw::memory::footprint(std::process::id()).unwrap_or(0);
+        if Swap::pays(floor, finished, all, resident, self.memory) {
             self.due = true;
             crate::serve::said::logged!(INFO,
-                "blaze serve: finished dependencies to be served from their images: {} crates, their arenas {:.2} GiB of {:.2} GiB, {left} units left",
+                "blaze serve: finished dependencies to be served from their images: {} crates, their arenas {:.2} GiB of {:.2} GiB, {left} units left, the daemon holding {:.2} GiB of {:.2}",
                 self.finished.len(),
                 finished as f64 / f64::from(1 << 30),
                 all as f64 / f64::from(1 << 30),
+                resident as f64 / f64::from(1 << 30),
+                self.memory as f64 / f64::from(1 << 30),
             );
         }
+    }
+
+    /// Whether serving the finished crates now pays, their arenas holding `finished` bytes of
+    /// every arena's `all`, the daemon `resident` bytes of the `memory` it may hold: the
+    /// type's rule. A floor of 0 serves each crate as soon as it is finished, whatever the
+    /// others hold: a test's setting, a swap a crate.
+    fn pays(floor: usize, finished: usize, all: usize, resident: u64, memory: u64) -> bool {
+        finished >= floor
+            && (floor == 0 || finished.saturating_mul(2) >= all || resident.saturating_mul(2) >= memory)
     }
 }
 

@@ -4556,3 +4556,22 @@ fn a_finished_dependency_is_served_from_the_image_written_mid_build_and_lets_go_
         drop((session, lowered));
     });
 }
+
+/// A swap pays once the finished crates' arenas reach the floor and either outweigh every other
+/// arena or the daemon holds half its memory: bcold58's census at 15.5 GiB of arenas had 5.3
+/// GiB finished against 7.6 GiB still compiling, so the first rule alone never asked a second
+/// swap, and bcold57 was killed at 84 GiB with 21 GiB of arenas. The control: the same arenas
+/// under half the memory ask none, and no pressure asks one below the floor.
+#[test]
+fn a_daemon_past_half_its_memory_serves_its_finished_dependencies_whatever_the_crates_still_compiling_hold() {
+    const GIB: usize = 1 << 30;
+    let memory = 84u64 << 30;
+    let floor = super::SERVE_FINISHED_GIB * GIB;
+    let (finished, all) = (5 * GIB + GIB / 3, 15 * GIB + GIB / 2);
+    assert!(!super::Swap::pays(floor, finished, all, 30 << 30, memory), "under half the memory");
+    assert!(super::Swap::pays(floor, finished, all, 42 << 30, memory), "at half the memory");
+    assert!(super::Swap::pays(floor, finished, all, 60 << 30, memory), "past half the memory");
+    assert!(!super::Swap::pays(floor, 3 * GIB, all, 80 << 30, memory), "below the floor");
+    assert!(super::Swap::pays(floor, 6 * GIB, 11 * GIB, 0, memory), "more than every other arena");
+    assert!(super::Swap::pays(0, 0, all, 0, memory), "a floor of 0 swaps each crate");
+}

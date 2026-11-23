@@ -1275,7 +1275,7 @@ pub(crate) fn engine(
             Err(error) => anyhow::bail!("the daemon's ${}: {error}", daemon::RESTORE_WITHOUT),
         },
         premises: daemon::Premises::of_this_process().map_err(anyhow::Error::msg)?,
-        kept_images: {
+        memory: {
             let machine = crate::raw::memory::machine_bytes()
                 .ok_or_else(|| anyhow::anyhow!("the memory this machine has: the kernel said none"))?;
             let value = match std::env::var(job::kept::MEMORY_VAR) {
@@ -1283,7 +1283,7 @@ pub(crate) fn engine(
                 Err(std::env::VarError::NotPresent) => None,
                 Err(error) => anyhow::bail!("the daemon's ${}: {error}", job::kept::MEMORY_VAR),
             };
-            job::kept::budget(job::kept::limit(value.as_deref(), machine).map_err(anyhow::Error::msg)?)
+            job::kept::limit(value.as_deref(), machine).map_err(anyhow::Error::msg)?
         },
     };
     let samplers_span = tracing::info_span!(target: "blaze", "daemon start: start the samplers").entered();
