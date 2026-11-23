@@ -62,9 +62,14 @@ static ALLOCATOR: Counting = Counting;
 /// One case measures at a time: the counts are the process's.
 static MEASURING: Mutex<()> = Mutex::new(());
 
+/// Holds the counts for one test: each test takes it first, so no other test allocates while
+/// it measures.
+fn alone() -> std::sync::MutexGuard<'static, ()> {
+    MEASURING.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// What `work` grew the global heap to, past what was live before it, and its value.
 fn grown<T>(work: impl FnOnce() -> T) -> (usize, T) {
-    let _alone = MEASURING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let before = LIVE.load(Ordering::Relaxed);
     PEAK.store(before, Ordering::Relaxed);
     let value = work();
@@ -153,6 +158,7 @@ fn recorded_facts(db: &Db, facts: u32, work: impl FnOnce()) -> usize {
 /// facts keep 64 rows (and a few times as many while they come), not 1.28 M.
 #[test]
 fn a_recorders_list_of_one_fact_read_many_times_holds_it_about_once() {
+    let _alone = alone();
     let db = db();
     let (bytes, _) = grown(|| recorded_facts(&db, FACTS, || read_each_many_times(&db)));
     assert!(bytes <= MOST, "{bytes} bytes of heap for {FACTS} facts read {TIMES} times each: at most {MOST}");
@@ -161,6 +167,7 @@ fn a_recorders_list_of_one_fact_read_many_times_holds_it_about_once() {
 /// The same within a query's run, whose own list is kept with its entry.
 #[test]
 fn a_runs_list_of_one_fact_read_many_times_holds_it_about_once() {
+    let _alone = alone();
     let db = db();
     let (bytes, _) = grown(|| recorded_facts(&db, FACTS, || _ = replays(&db, 1)));
     assert!(bytes <= MOST, "{bytes} bytes of heap for a run's {FACTS} facts read {TIMES} times each: at most {MOST}");
@@ -170,6 +177,7 @@ fn a_runs_list_of_one_fact_read_many_times_holds_it_about_once() {
 /// rows as it goes: it holds 512 rows (and a few times as many), not 2 M.
 #[test]
 fn a_flat_list_of_entries_that_read_the_same_facts_holds_each_about_once() {
+    let _alone = alone();
     const LEAVES: u32 = 4_000;
     let db = db();
     for at in 0..LEAVES {
@@ -192,6 +200,7 @@ fn a_flat_list_of_entries_that_read_the_same_facts_holds_each_about_once() {
 /// takes each row once.
 #[test]
 fn recorded_pieces_nested_inside_each_other_keep_each_row_once() {
+    let _alone = alone();
     const DEPTH: u32 = 200;
     const OWN: u32 = 200;
     fn nest(db: &Db, depth: u32, kept: &mut Vec<Recorded>) {
@@ -258,6 +267,7 @@ fn reads_one_fact(db: &dyn Database, at: u32) -> u32 {
 /// them 30 minutes into fifteen's cold build, bcold42).
 #[test]
 fn a_recorded_piece_keeps_the_rows_its_entries_read_not_the_entries() {
+    let _alone = alone();
     const PIECES: u32 = 5_000;
     const ASKED: u32 = 300;
     let db = db();
@@ -299,6 +309,7 @@ fn solves_through_the_big_piece(db: &dyn Database, at: u32) -> u32 {
 /// replayed goals 7,600 units into fifteen's cold build). Each entry still lists every row.
 #[test]
 fn entries_given_one_recorded_piece_name_it_and_keep_its_rows_once() {
+    let _alone = alone();
     const ENTRIES: u32 = 2_000;
     const ROWS: u32 = 2_000;
     let db = db();
@@ -319,4 +330,28 @@ fn entries_given_one_recorded_piece_name_it_and_keep_its_rows_once() {
     let ((), rows) = record(db.memo(), || _ = solves_through_the_big_piece(&db, ENTRIES - 1)).expect("on");
     assert_eq!(rows.len(), ROWS as usize, "an entry given the piece lists its rows");
     BIG.set(None);
+}
+
+/// A piece with 2,000 children that each read the same 512 facts: its flat list merges their
+/// rows as it gathers them, holding about the 512 distinct ones, not the 1 M gathered (a solved
+/// goal offered to the goal store took 92 MiB blocks this way in fifteen's cold build).
+#[test]
+fn a_flat_list_of_pieces_that_read_the_same_facts_holds_each_about_once() {
+    let _alone = alone();
+    const CHILDREN: u32 = 2_000;
+    let db = db();
+    let ((), outer) = record_node(db.memo(), || {
+        for _ in 0..CHILDREN {
+            record_node(db.memo(), || {
+                for n in 0..512 {
+                    blaze_memo::read(db.memo(), fact(n));
+                }
+            })
+            .expect("the recorder is on");
+        }
+    })
+    .expect("the recorder is on");
+    let (bytes, rows) = grown(|| outer.flat(db.memo()));
+    assert_eq!(rows.len(), 512, "each fact listed once");
+    assert!(bytes <= MOST, "{bytes} bytes of heap to flatten {CHILDREN} pieces of the same 512 facts: at most {MOST}");
 }

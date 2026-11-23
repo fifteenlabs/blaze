@@ -330,9 +330,11 @@ impl Recorded {
 
     /// [`Recorded::flat`], in `alloc`.
     pub fn flat_in<A: Allocator>(&self, memo: &Memo, alloc: A) -> Vec<Read, A> {
-        let mut rows = Vec::new_in(alloc);
-        self.each_node(|node| rows.extend(node.rows()));
-        flatten_in(memo, rows, &[], &[], &|out: &mut dyn fmt::Write| {
+        // The nodes' rows merged as they are gathered (`flatten_in`): a solved goal's nodes
+        // repeat each other's rows, and gathered whole first, one goal's offer took 92 MiB
+        // blocks and the heap 2 GiB in the 20 s before fifteen's cold build was killed at
+        // 84 GiB (bcold46).
+        flatten_in(memo, Vec::new_in(alloc), &[], std::slice::from_ref(self), &|out: &mut dyn fmt::Write| {
             let _ = out.write_str("a piece of work recorded by `blaze_memo::record`");
         })
     }
