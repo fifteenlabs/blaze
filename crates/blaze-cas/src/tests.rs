@@ -1839,15 +1839,16 @@ fn a_pack_a_batch_waiting_on_its_maps_moves_records_into_is_not_retired() {
     }
     let mut held = Vec::new();
     flush_holding(&mut sim, &mut store, &mut held, batch_map);
-    assert_eq!(store.pending.len(), 1, "the batch's moves are held back");
+    // Its puts are four times `DRAIN_MOST`: drained by several commits, each a batch.
+    assert!(!store.pending.is_empty(), "the batches' moves are held back");
     let pack = &store.tiers[0].packs[0];
     // Pack 0 and the pack the puts went on into; what moved cold is in a cold pack of its own.
     assert!(store.tiers[0].packs.len() >= 2 && store.tiers[0].dictionaries.is_empty());
     assert!(pack.usable == pack.committed, "pack 0 is read as far as it is committed");
     assert!(pack.dead * 2 >= pack.committed - PACK_HEADER, "pack 0 is half dead");
     assert!(
-        store.pending[0].moves.iter().any(|it| it.to.pack == 0),
-        "the batch moves records into pack 0"
+        store.pending.iter().flat_map(|it| &it.moves).any(|it| it.to.pack == 0),
+        "a batch waiting moves records into pack 0"
     );
     let settled = settle(&mut sim, &mut store);
     release(&mut sim, &mut store, held);

@@ -181,6 +181,15 @@ const SETTLE_MOST: u64 = 1 << 20;
 /// (each counted as [`DEMOTE_FROM`]), so a backlog of them does not take whole settles.
 const SHORT_MOST: u64 = SETTLE_MOST / 4;
 
+/// One commit drains at most about this many bytes of the writers' segments (it stops at the
+/// first chunk's end past it), so the copy it makes of them in its packs, held until it ends
+/// beside the segments it copied, is bounded; what it left is the next commit's, begun as the
+/// one in flight ends ([`Store::drain`]).
+#[cfg(not(test))]
+const DRAIN_MOST: u64 = 128 << 20;
+#[cfg(test)]
+const DRAIN_MOST: u64 = 64 << 10;
+
 /// Outputs from this long on are kept as content-defined chunks.
 const CHUNK_FROM: usize = 256 << 10;
 
@@ -1176,6 +1185,9 @@ pub struct Store {
     drains: Vec<Drain>,
     /// What was drained since the last commit began, for the next one.
     draining: Batch,
+    /// The segment the next drain begins with: one that a drain left at [`DRAIN_MOST`] goes
+    /// after the others the next time, so no writer's backlog holds the rest back.
+    drain_from: usize,
     /// Batches committed whose mappings have not all come, oldest first.
     pending: VecDeque<Batch>,
     /// Each key a drained record stands in for another's as the home of, while its move waits
@@ -2518,6 +2530,9 @@ struct Commit {
     /// The slot of the index table it wrote, and the last batch that table holds.
     index: Option<(u8, u64)>,
     head: Head,
+    /// Whether its drain took everything written before it began: only then does its head
+    /// remove the retiring packs ([`Store::start_commit`]).
+    whole: bool,
     /// What it copied out of the segments: durable with it.
     batch: Batch,
     steps: usize,
@@ -2685,6 +2700,7 @@ impl Store {
             own,
             drains,
             draining: Batch::default(),
+            drain_from: 0,
             pending: VecDeque::new(),
             copy_homes: ByHash::new_in(Global), // alloc: the store's own table, for its life
             next_batch: 0,
@@ -6958,10 +6974,23 @@ impl Store {
 
     /// Copies what every writer has published since the last drain into the packs, for the
     /// commit beginning: the keys keep pointing at the segments until the packs are mapped.
+    ///
+    /// It stops at the end of the first chunk past [`DRAIN_MOST`] bytes drained: the copy a
+    /// commit holds in its packs, beside the segments it was copied from until the commit
+    /// ends, is bounded however much the writers put since the last one. What it left wants
+    /// the next commit (`flush_wanted`), begun as this one ends.
     fn drain(&mut self) {
         let mut batch = std::mem::take(&mut self.draining);
         batch.puts.resize(self.drains.len(), 0);
-        for number in 0..self.drains.len() {
+        let segments = self.drains.len();
+        let mut drained = 0;
+        for turn in 0..segments {
+            let number = (self.drain_from + turn) % segments;
+            if drained >= DRAIN_MOST {
+                self.drain_from = number;
+                self.flush_wanted = true;
+                break;
+            }
             loop {
                 let at_chunk = self.drains[number].chunk;
                 // SAFETY: the store frees a segment's chunks only behind its drain, in
@@ -6971,6 +7000,7 @@ impl Store {
                 let next = chunk.next();
                 let (bytes, puts) = chunk.published();
                 let mut at = self.drains[number].at;
+                drained += bytes.saturating_sub(at);
                 while at < bytes {
                     at += self.drain_record(number, at_chunk, chunk, at, &mut batch);
                 }
@@ -6982,6 +7012,13 @@ impl Store {
                         drain.puts += puts;
                         drain.chunk = next;
                         drain.at = 0;
+                        if drained >= DRAIN_MOST {
+                            // The puts that ended in the chunks drained to their end.
+                            batch.puts[number] = drain.puts;
+                            self.drain_from = (number + 1) % segments;
+                            self.flush_wanted = true;
+                            break;
+                        }
                     }
                     None => {
                         batch.puts[number] = drain.puts + puts;
@@ -7647,6 +7684,12 @@ impl Store {
             let dir = self.tiers[0].dir.clone();
             return self.fail(dir, why);
         }
+        // A drain stopped at `DRAIN_MOST` left records for the next commit (`flush_wanted`),
+        // a settle's or the collector's among them: the move of a record out of a retiring
+        // pack, or of a whole file's value into a pack. So this commit's head removes no pack
+        // and drops no file, and writes no index table (which leaves out what a retiring pack
+        // holds): the first commit whose drain took everything before it does.
+        let whole = !self.flush_wanted;
         for pack in &mut self.tiers[0].packs {
             if pack.end > pack.committed {
                 let padded = pack.end.next_multiple_of(disk::BLOCK);
@@ -7675,12 +7718,12 @@ impl Store {
         }
         let mut dropped: Vec<ContentId> =
             // alloc: once per commit, the files its head lists as removed, held in the `Commit`
-            own.externals.iter().filter(|(_, it)| it.dropped).map(|(it, _)| *it).collect();
+            own.externals.iter().filter(|(_, it)| it.dropped && whole).map(|(it, _)| *it).collect();
         dropped.sort_unstable();
         // A commit the collector asks for writes no index table: it stays as small as what
         // was copied on, and the next commit a build asks for writes the table.
         let small = std::mem::take(&mut self.collecting.small_commit);
-        let swaps = !small && !self.index_mapping && self.migrating.is_none();
+        let swaps = whole && !small && !self.index_mapping && self.migrating.is_none();
         // A table built off this thread ([`rebuild`]) is written by the first commit after it
         // came back that may swap one in; a store with no worker builds it here when due.
         let mut built = match swaps && self.rebuild.off_thread {
@@ -7699,7 +7742,7 @@ impl Store {
         };
         // A pack retired with nothing copied on (every record of it dead or forgotten) is
         // still a head to write: the one that names it removed.
-        let retiring = own.packs.iter().any(|it| it.retiring);
+        let retiring = whole && own.packs.iter().any(|it| it.retiring);
         // A record forgotten alone since the last head is a head to write: the one listing it.
         let forgot = std::mem::take(&mut self.forgot);
         if packs.is_empty()
@@ -7719,6 +7762,10 @@ impl Store {
                     segment.set_durable(puts);
                 }
             }
+            // A drain stopped at `DRAIN_MOST` of records all written before: the rest now.
+            if std::mem::take(&mut self.flush_wanted) {
+                self.start_commit(effects);
+            }
             return;
         }
         // A file dropped, and one whose removal has not answered, are listed as removed: a
@@ -7728,7 +7775,7 @@ impl Store {
             .iter()
             .map(|(content, it)| ExternalRef {
                 content: *content,
-                len: if it.dropped { disk::EXTERNAL_REMOVED } else { it.len },
+                len: if it.dropped && whole { disk::EXTERNAL_REMOVED } else { it.len },
                 placed: it.placed,
             })
             .chain(own.removing.iter().map(|content| ExternalRef {
@@ -7750,7 +7797,7 @@ impl Store {
                     committed: it.end,
                     indexed: it.indexed,
                     dead: it.dead,
-                    removed: it.removed || it.retiring,
+                    removed: it.removed || (it.retiring && whole),
                     used: it.used.load(std::sync::atomic::Ordering::Relaxed),
                 })
                 // alloc: once per commit, the head it writes
@@ -7768,7 +7815,7 @@ impl Store {
                 .packs
                 .iter()
                 .enumerate()
-                .filter(|(_, it)| !it.removed && !it.retiring)
+                .filter(|(_, it)| !it.removed && !(it.retiring && whole))
                 .flat_map(|(at, it)| {
                     it.forgotten.iter().map(move |&offset| disk::ForgottenRef { pack: at as u32, offset })
                 })
@@ -7887,6 +7934,7 @@ impl Store {
             dropped,
             index,
             head,
+            whole,
             batch,
             steps,
             failed: None,
@@ -8255,7 +8303,7 @@ impl Store {
         self.note_heap();
         for at in 0..self.tiers[0].packs.len() {
             let pack = &mut self.tiers[0].packs[at];
-            if std::mem::take(&mut pack.retiring) {
+            if commit.whole && std::mem::take(&mut pack.retiring) {
                 pack.removed = true;
                 pack.base = None;
                 // Its records forgotten alone go with it: no head lists them again.
