@@ -1246,6 +1246,30 @@ pub struct UnitWriter {
     end: BuildEnd,
 }
 
+/// How many units of each crate have not compiled yet in a build: which crate a unit's compile
+/// finishes ([`BuildEnd::compiled`]).
+pub(super) struct Finishing<K> {
+    open: blaze_hash::HashMap<K, u32, std::alloc::Global>,
+}
+
+impl<K: Copy + Eq + std::hash::Hash> Finishing<K> {
+    /// Each unit's crate, none for a unit of no crate.
+    pub(super) fn new(of: &[Option<K>]) -> Finishing<K> {
+        let mut open = blaze_hash::HashMap::new_in(std::alloc::Global);
+        for &krate in of.iter().flatten() {
+            *open.entry(krate).or_insert(0) += 1;
+        }
+        Finishing { open }
+    }
+
+    /// One more unit of `krate` compiled (each unit told once): `krate` when it was its last.
+    pub(super) fn compiled(&mut self, krate: K) -> Option<K> {
+        let open = self.open.get_mut(&krate)?;
+        *open = open.checked_sub(1)?;
+        (*open == 0).then_some(krate)
+    }
+}
+
 /// The most crates a build may make and still be an edit's ([`BuildEnd::release`]): the crate
 /// edited and the few a changed interface reaches at once.
 const EDIT_CRATES: usize = 4;
@@ -1274,18 +1298,41 @@ struct BuildEnd {
     kept: Vec<bool>,
     /// Each unit whose compile ended ([`Writer::compiled`]).
     compiled: Vec<bool>,
+    /// Each crate's units whose compile has not ended yet.
+    open: Finishing<base_db::CrateKey>,
     /// Whether the build compiles code: none for a check.
     compiles: bool,
 }
 
 impl BuildEnd {
     fn new(crates: &Crates, units: usize, compiles: bool) -> BuildEnd {
+        BuildEnd::of((0..units).map(|unit| crates.key(unit)).collect(), compiles) // alloc: a crate a unit, once per build
+    }
+
+    fn of(of: Vec<Option<base_db::CrateKey>>, compiles: bool) -> BuildEnd {
+        let units = of.len();
+        let open = Finishing::new(&of);
         BuildEnd {
-            of: (0..units).map(|unit| crates.key(unit)).collect(), // alloc: a crate a unit, once per build
+            of,
             kept: vec![false; units],     // alloc: a flag a unit, once per build
             compiled: vec![false; units], // alloc: a flag a unit, once per build
+            open,
             compiles,
         }
+    }
+
+    /// Notes that `unit`'s compile ended: the crate it is of when that was its last unit's,
+    /// in a build that compiles code. Lets go of the solver caches then, not at the build's
+    /// end: kept for every dependency until the end, they were most of the trait solver's heap
+    /// in fifteen's cold build, which was killed at 84 GiB before its end (bcold45, 8,738 of
+    /// 9,911 units).
+    fn compiled(&mut self, unit: usize) -> Option<base_db::CrateKey> {
+        let compiled = self.compiled.get_mut(unit)?;
+        if std::mem::replace(compiled, true) {
+            return None;
+        }
+        let finished = self.open.compiled(self.of[unit]?);
+        finished.filter(|_| self.compiles)
     }
 
     /// How many crates the build made: those of a compiled unit not found kept.
@@ -1427,9 +1474,16 @@ impl Writer<Real> for UnitWriter {
     }
 
     fn compiled(&mut self, unit: usize) {
-        if let Some(compiled) = self.end.compiled.get_mut(unit) {
-            *compiled = true;
+        let Some(key) = self.end.compiled(unit) else { return };
+        // Every unit of the crate compiled: its own queries are done, and a dependent solves
+        // its goals in its own crate's caches. A workspace member's stay, for an edit to read.
+        let db = self.front.db();
+        let krate = db.krate(key);
+        if krate.data(db).origin.is_local() {
+            return;
         }
+        let _span = tracing::info_span!(target: "blaze", "solver caches of a finished crate let go").entered();
+        hir::evict::drop_crates_after_store(db, &[krate], false);
     }
 
     /// The writes asked for since the last apply, as three changes, each one maintenance pass

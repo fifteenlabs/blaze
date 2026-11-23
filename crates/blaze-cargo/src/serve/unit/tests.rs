@@ -4330,3 +4330,19 @@ fn a_dependencys_function_that_names_another_type_of_the_same_shape_reaches_the_
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
+
+/// A crate is told finished at its last unit's compile, once, whatever order its units end in
+/// and however often a unit is told: so a build lets go of a dependency's solver caches as
+/// soon as no unit of it is left, not at the build's end (fifteen's cold build kept every
+/// dependency's until it was killed at 84 GiB, bcold45).
+#[test]
+fn a_crate_is_finished_at_its_last_units_compile() {
+    let of = [Some(7_u32), Some(9), None, Some(7), Some(7)];
+    let mut finishing = super::Finishing::new(&of);
+    assert_eq!(finishing.compiled(7), None, "two units of 7 are left");
+    assert_eq!(finishing.compiled(9), Some(9), "9 has one unit");
+    assert_eq!(finishing.compiled(7), None, "one unit of 7 is left");
+    assert_eq!(finishing.compiled(7), Some(7), "7's last unit");
+    assert_eq!(finishing.compiled(7), None, "7 is finished once");
+    assert_eq!(finishing.compiled(3), None, "3 has no unit");
+}
