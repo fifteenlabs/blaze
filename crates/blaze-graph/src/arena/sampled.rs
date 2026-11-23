@@ -19,6 +19,16 @@
 //! before the block is handed out, and taken by the freeing thread before the block goes back
 //! to the allocator, so no other block of the same address can be in the table at once. A
 //! block that moves ([`lift`], [`land`]) takes its samples with it.
+//!
+//! What the samples promise: a site's held weights summed are, in expectation, the bytes its
+//! blocks hold now, the same as a fresh allocation of each block's size would give. A realloc
+//! keeps that through [`Keep`]: a block that grows keeps its samples (the bytes it already had
+//! are still held, and the growth is sampled as an allocation), one that shrinks keeps each
+//! sample with the chance its new size is of its old, and one counted as a fresh allocation of
+//! its new size (it moved to another holder) keeps none. Without that a vector that doubled to
+//! 64 MiB and was then shrunk to its length kept 64 MiB of samples on a block of kilobytes:
+//! fifteen's cold builds showed 10-19 GiB held at `flatten_in` and `pass_on` with 33-40 GiB of
+//! live heap in all (session 9, mem3/mem4 lanes).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -143,23 +153,70 @@ fn lifted(address: u64) -> Lifted {
     out
 }
 
+/// Which of a reallocated block's samples it keeps: each with the chance `kept` in `of`, so
+/// that what its samples stand for stays, in expectation, the bytes it holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Keep {
+    kept: u64,
+    of: u64,
+}
+
+impl Keep {
+    /// Every sample: the realloc failed, or the block grew (what it held is held still).
+    pub(super) const ALL: Keep = Keep { kept: 1, of: 1 };
+    /// None: the block is counted as a fresh allocation of its new size, sampled as one.
+    pub(super) const NONE: Keep = Keep { kept: 0, of: 1 };
+
+    /// A block of `from` bytes reallocated to `to` in place of its holder: all its samples if
+    /// it grew, each with the chance `to` in `from` if it shrank.
+    pub(super) fn resized(from: usize, to: usize) -> Keep {
+        match to >= from {
+            true => Keep::ALL,
+            false => Keep { kept: to as u64, of: from as u64 },
+        }
+    }
+
+    /// Whether one sample stays: every one at `ALL`, none at `NONE`, else a coin.
+    fn stays(self) -> bool {
+        self.kept >= self.of || (self.kept > 0 && coin(self.of) < self.kept)
+    }
+}
+
+/// The coins of [`Keep`]: one SplitMix64 stream shared by every thread, a step per shrunk
+/// sample. Named here, not ambient: inside the allocator no other randomness can be reached
+/// (a `SplitMix64` needs `&mut`), and an estimate needs only coins independent of the blocks.
+static COINS: AtomicU64 = AtomicU64::new(0);
+
+/// A number in `0..below`, about uniform.
+#[cold]
+fn coin(below: u64) -> u64 {
+    let z = blaze_rng::mix(COINS.fetch_add(blaze_rng::GAMMA, Ordering::Relaxed));
+    ((u128::from(z) * u128::from(below)) >> 64) as u64
+}
+
 /// The realloc of the block that was at `old` gave `new` (null: it failed and the block is
-/// where it was): the samples [`lift`] held are the block's at its address now.
+/// where it was): the samples [`lift`] held that `keep` keeps are the block's at its address
+/// now, and the rest are gone, as at a free.
 #[inline(always)]
-pub(super) fn land(lifted: Lifted, old: *mut u8, new: *mut u8) {
+pub(super) fn land(lifted: Lifted, old: *mut u8, new: *mut u8, keep: Keep) {
     if lifted.any {
-        landed(lifted, old.addr() as u64, new.addr() as u64);
+        landed(lifted, old.addr() as u64, new.addr() as u64, keep);
     }
 }
 
 #[cold]
 #[inline(never)]
-fn landed(lifted: Lifted, old: u64, new: u64) {
+fn landed(lifted: Lifted, old: u64, new: u64, keep: Keep) {
     let from = bucket(old);
-    let stays = new == 0 || new == old;
+    let failed = new == 0;
+    let stays = failed || new == old;
     let to = bucket(new);
     for way in (0..WAYS).filter(|way| lifted.ways[*way]) {
         let place = &ADDRESSES[from].0[way];
+        if !failed && !keep.stays() {
+            place.store(0, Ordering::Release);
+            continue;
+        }
         if stays {
             place.store(old, Ordering::Release);
             continue;
@@ -228,15 +285,15 @@ mod tests {
         // Another block is handed the old address meanwhile and freed: the lifted sample stays.
         put(block(1).addr(), [12].into_iter());
         freed(block(1));
-        land(lifted, block(1), block(3));
+        land(lifted, block(1), block(3), Keep::ALL);
         assert_eq!(held(11), 1);
         freed(block(1));
         assert_eq!(held(11), 1, "the old address is no longer its block");
         // A realloc in place, and one that failed, put it back where it was.
         let lifted = lift(block(3));
-        land(lifted, block(3), block(3));
+        land(lifted, block(3), block(3), Keep::ALL);
         let lifted = lift(block(3));
-        land(lifted, block(3), std::ptr::null_mut());
+        land(lifted, block(3), std::ptr::null_mut(), Keep::NONE);
         assert_eq!(held(11), 1);
         // Two samples of one block (it grew in place past a second sample) both go at its free.
         put(block(3).addr(), [11].into_iter());
@@ -327,7 +384,12 @@ mod tests {
                                     made += 1;
                                     let to = base + made * 16;
                                     let lifted = lift(mine[at].0 as usize as *mut u8);
-                                    land(lifted, mine[at].0 as usize as *mut u8, to as usize as *mut u8);
+                                    land(
+                                        lifted,
+                                        mine[at].0 as usize as *mut u8,
+                                        to as usize as *mut u8,
+                                        Keep::ALL,
+                                    );
                                     mine[at].0 = to;
                                 }
                                 _ => {}
