@@ -34,7 +34,7 @@ use blaze_ids::ContentId;
 
 use crate::{
     CycleKind, Fact, Gid, Kind, Memo, Plant, Reads,
-    arena::{Slot, with_local},
+    arena::Slot,
     task,
     trie::Head,
 };
@@ -251,33 +251,51 @@ pub fn replay_recorded(memo: &Memo, recorded: &Recorded) {
 
 /// What a piece of work recorded with [`record_node`] read: shared, and never written after
 /// it is made. Its boundary rows name entries of this snapshot by id, so it is kept only in a
-/// cache a later snapshot starts over or carries with their arenas (the trait solver's). Not
-/// the entries it asked: a solved goal asks hundreds that read a few facts between them, and
-/// their addresses were 9.7 GiB of the solver's caches 30 minutes into fifteen's cold build
-/// (bcold42).
+/// cache a later snapshot starts over or carries with their arenas (the trait solver's).
+///
+/// It keeps no entry's address: an entry it asked whose flat list is a few rows
+/// ([`INLINE_MOST`]) gives it those rows, as most do (a solved goal asks hundreds that read a
+/// few facts between them); a larger one gives it its flat list, shared ([`SharedFlat`]):
+/// made once for the entry, and named, not copied, by every piece that asks it. Copied into
+/// each, the flat lists of the entries the solver's goals asked (a trait's impls, read by
+/// every goal of that trait) held a solved goal at about 100 KiB of rows, and the goals of
+/// fifteen's slackdb, kept by its crate's solver cache and its bodies' lists, grew the heap by
+/// 7 GiB in 3.5 minutes until the cold build was killed at 84 GiB, 8,692 units (bcold48).
 #[derive(Clone)]
 pub struct Recorded(std::sync::Arc<Node>);
 
 pub(crate) struct Node {
-    /// The input rows the work read itself or through the entries it asked (down to their
-    /// boundaries), sorted and deduplicated: the rows of its own flat list before its first
-    /// boundary row.
-    pub(crate) inputs: Box<[Read], Global>,
-    /// Its own flat list's boundary rows, as kind and key (16 bytes a row, not a [`Read`]'s
-    /// 72): most of a solved goal's rows.
+    /// The input rows the work read itself or through the small entries it asked
+    /// ([`INLINE_MOST`]), sorted and deduplicated.
+    inputs: Box<[Read], Global>,
+    /// The same rows' boundary rows, as kind and key (16 bytes a row, not a [`Read`]'s 72).
     boundaries: Box<[Boundary], Global>,
+    /// The flat lists of the other entries it asked, each shared with the entry's lists and
+    /// with every other piece that asked it, by address, each once.
+    entries: Box<[SharedFlat], Global>,
     /// The pieces recorded or replayed inside it, each once.
     pub(crate) children: Box<[Recorded], Global>,
-    /// Whether any row of it or of its children is an untracked read.
+    /// Whether any row of it, of an entry it asked or of its children is an untracked read.
     untracked: bool,
 }
 
 impl Node {
-    /// Its own rows: the input rows, then the boundary rows, sorted.
+    /// The rows it keeps itself: the input rows, then the boundary rows, sorted. Not those of
+    /// its [`Node::entries`].
     pub(crate) fn rows(&self) -> impl ExactSizeIterator<Item = Read> + '_ {
         Direct { inputs: self.inputs.iter(), boundaries: self.boundaries.iter() }
     }
+
+    /// The flat lists of the entries it asked that it names rather than copies.
+    pub(crate) fn entries(&self) -> &[SharedFlat] {
+        &self.entries
+    }
 }
+
+/// The most rows an entry's flat list may hold for a recorded piece that asked it to copy them
+/// rather than name the list: a few rows cost about what naming it does, and merge with the
+/// piece's other rows (many entries reading the same fact or two).
+const INLINE_MOST: usize = 4;
 
 impl Recorded {
     /// The node of a recorder's `taken` rows and entries and its `children`: its own flat
@@ -285,10 +303,44 @@ impl Recorded {
     /// children named.
     fn new(memo: &Memo, taken: task::Taken) -> Recorded {
         let children = taken.nodes;
-        let rows = flatten_in(memo, taken.reads, &taken.callees, &[], &|out: &mut dyn fmt::Write| {
+        let named = |out: &mut dyn fmt::Write| {
             let _ = out.write_str("a piece of work recorded by `blaze_memo::record`");
-        });
-        let untracked = rows.iter().any(|read| read.is_untracked()) || children.iter().any(Recorded::is_untracked);
+        };
+        let mut rows = taken.reads;
+        // alloc: the piece's names for the larger entries it asked, kept as long as it is
+        let mut entries: Vec<SharedFlat, Global> = Vec::new_in(Global);
+        // The entries whose rows it copies, walked together at the end.
+        let mut copied: Vec<*const Head, Global> = Vec::new_in(Global);
+        for &callee in &taken.callees {
+            // SAFETY: a callee outlives every entry and run that names it ([`Lists`]); this
+            // run's ends here.
+            let Some(lists) = (unsafe { &*callee }).lists() else { continue };
+            if lists.callees().is_empty() && lists.nodes().is_empty() && lists.direct().len() <= INLINE_MOST {
+                rows.extend(lists.direct());
+                continue;
+            }
+            // SAFETY: as above.
+            let named = |out: &mut dyn fmt::Write| name_entry(unsafe { &*callee }, out);
+            if lists.first_asked_by_a_piece() {
+                // The first piece to ask it copies its rows: an entry one piece asks (a run's
+                // own entries, recorded) is listed once either way, and a shared list would
+                // be a second copy of it.
+                copied.push(callee);
+                continue;
+            }
+            let shared = lists.shared(memo, &named);
+            if shared.rows.len() <= INLINE_MOST {
+                rows.extend_from_slice(&shared.rows);
+            } else {
+                entries.push(shared);
+            }
+        }
+        let rows = flatten_in(memo, rows, &copied, &[], &named);
+        entries.sort_unstable_by_key(|it| std::sync::Arc::as_ptr(&it.0));
+        entries.dedup_by_key(|it| std::sync::Arc::as_ptr(&it.0));
+        let untracked = rows.iter().any(|read| read.is_untracked())
+            || entries.iter().any(|it| it.untracked)
+            || children.iter().any(Recorded::is_untracked);
         let split = rows.partition_point(|read| matches!(read, Read::Input { .. }));
         // alloc: the piece's own rows, kept as long as it is (a solved goal: in the solver's
         // caches)
@@ -304,6 +356,7 @@ impl Recorded {
         Recorded(std::sync::Arc::new(Node {
             inputs: inputs.into_boxed_slice(),
             boundaries: boundaries.into_boxed_slice(),
+            entries: entries.into_boxed_slice(),
             children: children.into_boxed_slice(),
             untracked,
         }))
@@ -350,6 +403,7 @@ impl Recorded {
         size_of::<Node>()
             + size_of_val(&*self.0.inputs)
             + size_of_val(&*self.0.boundaries)
+            + size_of_val(&*self.0.entries)
             + size_of_val(&*self.0.children)
     }
 }
@@ -373,6 +427,7 @@ impl fmt::Debug for Recorded {
         f.debug_struct("Recorded")
             .field("inputs", &self.0.inputs.len())
             .field("boundaries", &self.0.boundaries.len())
+            .field("entries", &self.0.entries.len())
             .field("children", &self.0.children.len())
             .finish()
     }
@@ -489,7 +544,10 @@ pub fn record_readers<T>(memo: &Memo, work: impl FnOnce() -> T) -> Result<(T, Re
     rows.extend(taken.reads.iter().map(|read| (*read, Reader::Work)));
     todo.extend(taken.callees.iter().map(|callee| (*callee, ASKED_BY_WORK)));
     // The pieces recorded inside the work keep their rows flat: they are the work's.
-    each_node_of(&taken.nodes, |node| rows.extend(node.rows().map(|read| (read, Reader::Work))));
+    each_node_of(&taken.nodes, |node| {
+        rows.extend(node.rows().map(|read| (read, Reader::Work)));
+        rows.extend(node.entries().iter().flat_map(|it| it.rows().iter().map(|read| (*read, Reader::Work))));
+    });
     // As in `record_node`: an outer run read what this work read.
     task::give_recorded(&Recorded::new(memo, taken));
     while let Some((entry, asker)) = todo.pop() {
@@ -506,7 +564,10 @@ pub fn record_readers<T>(memo: &Memo, work: impl FnOnce() -> T) -> Result<(T, Re
         let Some(lists) = head.lists() else { continue };
         let reader = Reader::Query { kind: KindId(head.kind), key_hash: head.hash, at };
         rows.extend(lists.direct().map(|read| (read, reader)));
-        each_node_of(lists.nodes(), |node| rows.extend(node.rows().map(|read| (read, reader))));
+        each_node_of(lists.nodes(), |node| {
+            rows.extend(node.rows().map(|read| (read, reader)));
+            rows.extend(node.entries().iter().flat_map(|it| it.rows().iter().map(|read| (*read, reader))));
+        });
         todo.extend(lists.callees().iter().map(|callee| (*callee, at)));
     }
     rows.sort_unstable();
@@ -528,8 +589,9 @@ pub fn record_readers<T>(memo: &Memo, work: impl FnOnce() -> T) -> Result<(T, Re
 /// noted, `Slot::borrow`) and is reachable only while that snapshot, which holds every arena
 /// it names, lives. A fixpoint member shares its head's lists (its head is published first,
 /// `fetch::execute`): the member read its head through the cycle's path of asks, each a noted
-/// borrow, so the head's arena outlives it the same way. Nothing here has a destructor: an
-/// arena's drop frees its lists and flat lists with its memory, in whatever order arenas drop.
+/// borrow, so the head's arena outlives it the same way. An arena's drop frees its lists with
+/// its memory, in whatever order arenas drop, and releases its counts of their flat lists and
+/// pieces, which are on the global heap and kept as long as anything names them.
 pub(crate) struct Lists {
     /// The arena these lists are in: where the flat list is kept when made.
     slot: *const Slot,
@@ -548,7 +610,9 @@ pub(crate) struct Lists {
     /// The recorded pieces of work (solved goals) its run was given, each once, their rows
     /// kept with them: a box in the arena, dropped with it. Null when none.
     nodes: *const Box<[Recorded], Global>,
-    /// The flat list ([`Flat`]), null until made.
+    /// The flat list, null until made: a [`SharedFlat`]'s pointer, whose count these lists
+    /// hold one of until their arena drops; [`ASKED_ONCE`] while none is made and a recorded
+    /// piece asked the entry ([`Lists::first_asked_by_a_piece`]).
     flat: AtomicPtr<Flat>,
 }
 
@@ -565,9 +629,48 @@ impl Boundary {
     }
 }
 
-/// A made flat list, in its lists' arena.
-struct Flat {
-    rows: *const [Read],
+/// A made flat list: on the global heap, shared by the entry's lists and by every recorded
+/// piece that asked the entry ([`Node::entries`]), so it lives while any of them does.
+pub(crate) struct Flat {
+    rows: Box<[Read], Global>,
+    /// Whether any row is an untracked read.
+    untracked: bool,
+}
+
+/// What [`Lists::flat`] holds while no flat list is made and a recorded piece asked the entry:
+/// never a `Flat`'s address (they are aligned).
+const ASKED_ONCE: *mut Flat = ptr::without_provenance_mut(1);
+
+/// A handle on an entry's flat list ([`Lists::shared`]).
+#[derive(Clone)]
+pub(crate) struct SharedFlat(std::sync::Arc<Flat>);
+
+impl std::ops::Deref for SharedFlat {
+    type Target = Flat;
+
+    fn deref(&self) -> &Flat {
+        &self.0
+    }
+}
+
+impl SharedFlat {
+    pub(crate) fn rows(&self) -> &[Read] {
+        &self.0.rows
+    }
+
+    fn address(&self) -> *const Flat {
+        std::sync::Arc::as_ptr(&self.0)
+    }
+}
+
+/// Drops the count of a [`SharedFlat`] that a [`Lists`] held, as its arena drops.
+///
+/// # Safety
+///
+/// `at` is from `Arc::into_raw` of a `Flat`, whose count is released once.
+unsafe fn release_flat(at: *mut u8) {
+    // SAFETY: the caller's.
+    drop(unsafe { std::sync::Arc::from_raw(at.cast_const().cast::<Flat>()) });
 }
 
 impl Lists {
@@ -638,43 +741,87 @@ impl Lists {
     }
 
     /// The flat list if made.
-    fn made(&self) -> Option<&[Read]> {
+    fn made(&self) -> Option<&Flat> {
         let flat = self.flat.load(Atomic::Acquire);
-        // SAFETY: a published `Flat` and its rows are in the lists' arena, never written again.
-        (!flat.is_null()).then(|| unsafe { &*(*flat).rows })
+        // SAFETY: a published `Flat`, whose count these lists hold until their arena drops.
+        (flat != ASKED_ONCE).then(|| unsafe { flat.as_ref() }).flatten()
+    }
+
+    /// Whether this is the first recorded piece to ask the entry (none made its flat list
+    /// yet): it copies the rows, and the next one shares a flat list made for every piece
+    /// after it ([`Lists::shared`]). So an entry k pieces ask costs at most twice its flat
+    /// list and a handle a piece, never k copies of it, and one asked once is never made a
+    /// list of its own.
+    fn first_asked_by_a_piece(&self) -> bool {
+        self.flat.compare_exchange(ptr::null_mut(), ASKED_ONCE, Atomic::AcqRel, Atomic::Acquire).is_ok()
     }
 
     /// The flat list: every input and boundary row of these lists and of every callee's,
-    /// transitively, sorted and deduplicated; `named` names the entry for a refusal. Made at
-    /// the first ask and kept in the lists' arena; with no callees it is the direct list.
-    /// Two tasks asking at once may both make it, and the first published is kept (the same
-    /// rows: the list is a function of the entry; the other copy is unreachable arena bytes,
-    /// as a lost trie race's node is).
+    /// transitively, sorted and deduplicated; `named` names the entry for a refusal. With no
+    /// callees and no pieces it is the direct list; else it is made at the first ask
+    /// ([`Lists::shared`]) and kept.
     ///
     /// # Panics
     ///
     /// Where the rows hold one fact with two digests: two snapshots' reads mixed.
     pub(crate) fn flat(&self, memo: &Memo, named: &dyn Fn(&mut dyn fmt::Write)) -> &[Read] {
         if let Some(made) = self.made() {
-            return made;
+            return &made.rows;
         }
         if self.callees().is_empty() && self.boundaries().is_empty() && self.nodes().is_empty() {
             return self.inputs();
         }
+        self.shared(memo, named);
+        &self.made().expect("`shared` publishes the flat list").rows
+    }
+
+    /// The flat list ([`Lists::flat`]) as a handle that keeps it: made at the first ask and
+    /// kept, these lists holding one count of it until their arena drops. Two tasks asking at
+    /// once may both make it, and the first published is kept (the same rows: the list is a
+    /// function of the entry); the other is dropped.
+    ///
+    /// # Panics
+    ///
+    /// As [`Lists::flat`].
+    pub(crate) fn shared(&self, memo: &Memo, named: &dyn Fn(&mut dyn fmt::Write)) -> SharedFlat {
+        let mut seen = self.flat.load(Atomic::Acquire);
+        if !seen.is_null() && seen != ASKED_ONCE {
+            // SAFETY: published from `Arc::into_raw`; these lists hold a count of it, so it is
+            // alive while they are.
+            unsafe { std::sync::Arc::increment_strong_count(seen) };
+            // SAFETY: the count just taken.
+            return SharedFlat(unsafe { std::sync::Arc::from_raw(seen) });
+        }
         let mut rows = Vec::new_in(Global);
         rows.extend(self.direct());
         let rows = flatten_in(memo, rows, self.callees(), self.nodes(), named);
-        // SAFETY: the lists' own arena, alive while the lists are.
-        let slot = unsafe { &*self.slot };
-        let made = with_local(slot, |local| -> *mut Flat {
-            let kept: *const [Read] = local.alloc_slice_copy(&rows);
-            local.alloc(Flat { rows: kept })
-        });
-        match self.flat.compare_exchange(ptr::null_mut(), made, Atomic::AcqRel, Atomic::Acquire) {
-            // SAFETY: just made in the arena, published by release.
-            Ok(_) => unsafe { &*(*made).rows },
-            // SAFETY: the winner's, published by release.
-            Err(theirs) => unsafe { &*(*theirs).rows },
+        let untracked = rows.iter().any(|read| read.is_untracked());
+        let flat = std::sync::Arc::new(Flat { rows: rows.into_boxed_slice(), untracked });
+        let raw = std::sync::Arc::into_raw(flat.clone()).cast_mut();
+        let published = loop {
+            match self.flat.compare_exchange(seen, raw, Atomic::AcqRel, Atomic::Acquire) {
+                Ok(_) => break Ok(()),
+                // A piece marked it asked meanwhile: still none made.
+                Err(now) if now.is_null() || now == ASKED_ONCE => seen = now,
+                Err(theirs) => break Err(theirs),
+            }
+        };
+        match published {
+            Ok(()) => {
+                // SAFETY: the lists' own arena, alive while the lists are.
+                let slot = unsafe { &*self.slot };
+                // The count `raw` holds, released once, as the arena drops.
+                slot.drop_with(raw.cast(), release_flat);
+                SharedFlat(flat)
+            }
+            Err(theirs) => {
+                // SAFETY: `raw` was not published: its count is released here, once.
+                unsafe { release_flat(raw.cast()) };
+                // SAFETY: as for a made one above.
+                unsafe { std::sync::Arc::increment_strong_count(theirs) };
+                // SAFETY: the count just taken.
+                SharedFlat(unsafe { std::sync::Arc::from_raw(theirs) })
+            }
         }
     }
 }
@@ -758,7 +905,7 @@ fn flatten_in<A: Allocator>(
             // SAFETY: a callee outlives every entry and run that names it ([`Lists`]).
             let Some(lists) = (unsafe { &*at }).lists() else { continue };
             if let Some(made) = lists.made() {
-                rows.extend_from_slice(made);
+                rows.extend_from_slice(&made.rows);
                 continue;
             }
             rows.extend(lists.direct());
@@ -767,8 +914,15 @@ fn flatten_in<A: Allocator>(
         }
     }
     let mut compact_at = rows.len().max(FLAT_COMPACT_FROM) * 2;
+    // The entries' flat lists the pieces name, each taken once however many pieces name it.
+    let mut taken: blaze_hash::HashSet<*const Flat, Global> = blaze_hash::HashSet::new_in(Global);
     each_node_of(&pieces, |node| {
         rows.extend(node.rows());
+        for entry in node.entries() {
+            if taken.insert(entry.address()) {
+                rows.extend_from_slice(entry.rows());
+            }
+        }
         if rows.len() >= compact_at {
             rows.sort_unstable();
             rows.dedup();

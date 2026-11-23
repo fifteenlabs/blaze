@@ -355,3 +355,75 @@ fn a_flat_list_of_pieces_that_read_the_same_facts_holds_each_about_once() {
     assert_eq!(rows.len(), 512, "each fact listed once");
     assert!(bytes <= MOST, "{bytes} bytes of heap to flatten {CHILDREN} pieces of the same 512 facts: at most {MOST}");
 }
+
+/// How many facts [`wide`] reads.
+const WIDE: u32 = 1_000;
+
+#[blaze_memo::tracked(returns(copy))]
+fn wide(db: &dyn Database, at: u32) -> u32 {
+    for n in 0..WIDE {
+        blaze_memo::read(db.memo(), fact(n));
+    }
+    at
+}
+
+#[blaze_memo::tracked(returns(copy))]
+fn through_wide(db: &dyn Database, at: u32) -> u32 {
+    wide(db, 0) + at
+}
+
+std::thread_local! {
+    static PIECES: std::cell::RefCell<Vec<Recorded>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[blaze_memo::tracked(returns(copy))]
+fn solves_through_every_piece(db: &dyn Database, at: u32) -> u32 {
+    PIECES.with_borrow(|pieces| {
+        for piece in pieces {
+            replay_recorded(db.memo(), piece);
+        }
+    });
+    at
+}
+
+/// 2,000 recorded pieces that each ask the same two entries, which read 1,000 facts between
+/// them, and read one fact of their own, each piece kept (as the trait solver keeps every goal
+/// it solved, each asking the same impls of its trait): a piece names the entries' flat list,
+/// made once and shared, and does not copy its 1,000 rows (2,000 x 72 KB, 144 MB; the goals of
+/// fifteen's slackdb held about 100 KiB of rows each this way and grew the heap by 7 GiB in 3.5
+/// minutes, bcold48). Each piece, and an entry given all of them, still lists every row once.
+#[test]
+fn recorded_pieces_that_ask_one_wide_entry_share_its_flat_list() {
+    let _alone = alone();
+    const PIECES_KEPT: u32 = 2_000;
+    let db = db();
+    let (bytes, kept) = grown(|| {
+        (0..PIECES_KEPT)
+            .map(|at| {
+                record_node(db.memo(), || {
+                    wide(&db, 0);
+                    through_wide(&db, 1);
+                    blaze_memo::read(db.memo(), fact(WIDE + at));
+                })
+                .expect("the recorder is on")
+                .1
+            })
+            .collect::<Vec<Recorded>>()
+    });
+    let most = 6 << 20;
+    assert!(
+        bytes <= most,
+        "{bytes} bytes of heap for {PIECES_KEPT} kept pieces asking entries of {WIDE} facts: at most {most}"
+    );
+    let rows = kept[7].flat(db.memo());
+    let expected: Vec<Read> = {
+        let mut it: Vec<Read> = (0..WIDE).chain([WIDE + 7]).map(|n| Read::from(fact(n))).collect();
+        it.sort_unstable();
+        it
+    };
+    assert_eq!(rows, expected, "a piece lists its own fact and every fact its entries read, once");
+    PIECES.set(kept);
+    let ((), rows) = record(db.memo(), || _ = solves_through_every_piece(&db, 0)).expect("on");
+    assert_eq!(rows.len(), (WIDE + PIECES_KEPT) as usize, "an entry given every piece lists each row once");
+    PIECES.set(Vec::new());
+}

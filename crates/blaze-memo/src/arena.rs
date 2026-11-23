@@ -436,7 +436,7 @@ impl Slot {
     }
 
     /// Runs `drop` on `at` when the arena drops.
-    fn drop_with(&self, at: *mut u8, drop: unsafe fn(*mut u8)) {
+    pub(crate) fn drop_with(&self, at: *mut u8, drop: unsafe fn(*mut u8)) {
         self.drops.lock().push(InputDrop { at, drop });
     }
 
