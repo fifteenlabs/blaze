@@ -208,9 +208,10 @@ pub fn record_in<T, A: Allocator>(
     Ok((value, recorded.flat_in(memo, alloc)))
 }
 
-/// [`record`], what `work` read kept as a [`Recorded`]: the rows it read itself, the entries
-/// it asked and the [`Recorded`]s of the pieces of work recorded inside it (or replayed into
-/// it, [`replay_recorded`]), each named, not copied. A piece of work recorded inside another
+/// [`record`], what `work` read kept as a [`Recorded`]: the rows it read itself and through
+/// the entries it asked (down to their boundaries, as a flat list), kept compact, and the
+/// [`Recorded`]s of the pieces of work recorded inside it (or replayed into it,
+/// [`replay_recorded`]), each named, not copied. A piece of work recorded inside another
 /// is a child of it, so a nest of recorded work (the trait solver's goals, each recorded
 /// inside the goal that asked it) keeps each row once, where a flat list per piece keeps each
 /// row once per piece above it. An outer query run takes its rows when given one.
@@ -232,15 +233,9 @@ pub fn record_node<T>(memo: &Memo, work: impl FnOnce() -> T) -> Result<(T, Recor
     let taken = frame.take_reads();
     let children = frame.take_children();
     drop(pushed);
-    let untracked = taken.reads.iter().any(|read| read.is_untracked()) || children.iter().any(Recorded::is_untracked);
-    let recorded = Recorded(std::sync::Arc::new(Node {
-        reads: taken.reads.into_boxed_slice(),
-        callees: taken.callees.into_boxed_slice(),
-        children: children.into_boxed_slice(),
-        untracked,
-    }));
+    let recorded = Recorded::new(memo, taken, children);
     // An outer run read what this work read: a recorder keeps it as a child, a query's run
-    // takes its rows and entries as though asked there.
+    // takes its rows as though read there.
     task::give_recorded(&recorded);
     Ok((value, recorded))
 }
@@ -256,31 +251,64 @@ pub fn replay_recorded(memo: &Memo, recorded: &Recorded) {
 }
 
 /// What a piece of work recorded with [`record_node`] read: shared, and never written after
-/// it is made. Its entries are named by address, as a [`Lists`]' callees are, so it is kept
-/// only where they are kept: in a cache a later snapshot starts over or carries with their
-/// arenas (the trait solver's), as a list of [`Read::Query`] rows naming them by id is.
+/// it is made. Its boundary rows name entries of this snapshot by id, so it is kept only in a
+/// cache a later snapshot starts over or carries with their arenas (the trait solver's). Not
+/// the entries it asked: a solved goal asks hundreds that read a few facts between them, and
+/// their addresses were 9.7 GiB of the solver's caches 30 minutes into fifteen's cold build
+/// (bcold42).
 #[derive(Clone)]
 pub struct Recorded(std::sync::Arc<Node>);
 
 pub(crate) struct Node {
-    /// The rows the work read itself, sorted and deduplicated.
-    pub(crate) reads: Box<[Read], Global>,
-    /// The entries it asked, sorted and deduplicated.
-    pub(crate) callees: Box<[*const Head], Global>,
+    /// The input rows the work read itself or through the entries it asked (down to their
+    /// boundaries), sorted and deduplicated: the rows of its own flat list before its first
+    /// boundary row.
+    pub(crate) inputs: Box<[Read], Global>,
+    /// Its own flat list's boundary rows, as kind and key (16 bytes a row, not a [`Read`]'s
+    /// 72): most of a solved goal's rows.
+    boundaries: Box<[Boundary], Global>,
     /// The pieces recorded or replayed inside it, each once.
     pub(crate) children: Box<[Recorded], Global>,
     /// Whether any row of it or of its children is an untracked read.
     untracked: bool,
 }
 
-// SAFETY: its entries' heads are published and never written but for their lists' flat list,
-// set once by compare-and-swap ([`Lists::flat`]); they live while the arenas a holder keeps
-// alive (see [`Recorded`]). The rest is plain data.
-unsafe impl Send for Node {}
-// SAFETY: as for `Send`.
-unsafe impl Sync for Node {}
+impl Node {
+    /// Its own rows: the input rows, then the boundary rows, sorted.
+    pub(crate) fn rows(&self) -> impl ExactSizeIterator<Item = Read> + '_ {
+        Direct { inputs: self.inputs.iter(), boundaries: self.boundaries.iter() }
+    }
+}
 
 impl Recorded {
+    /// The node of a recorder's `taken` rows and entries and its `children`: its own flat
+    /// list (what it read itself and through the entries it asked), kept compact, and its
+    /// children named.
+    fn new(memo: &Memo, taken: task::Taken, children: Vec<Recorded, Global>) -> Recorded {
+        let rows = flatten_in(memo, taken.reads, &taken.callees, &|out: &mut dyn fmt::Write| {
+            let _ = out.write_str("a piece of work recorded by `blaze_memo::record`");
+        });
+        let untracked = rows.iter().any(|read| read.is_untracked()) || children.iter().any(Recorded::is_untracked);
+        let split = rows.partition_point(|read| matches!(read, Read::Input { .. }));
+        // alloc: the piece's own rows, kept as long as it is (a solved goal: in the solver's
+        // caches)
+        let boundaries: Vec<Boundary, Global> = rows[split..]
+            .iter()
+            .map(|read| match *read {
+                Read::Query { kind, key } => Boundary { kind, key },
+                Read::Input { .. } => unreachable!("a flat list is sorted: its input rows come first"),
+            })
+            .collect();
+        let mut inputs = rows;
+        inputs.truncate(split);
+        Recorded(std::sync::Arc::new(Node {
+            inputs: inputs.into_boxed_slice(),
+            boundaries: boundaries.into_boxed_slice(),
+            children: children.into_boxed_slice(),
+            untracked,
+        }))
+    }
+
     /// Whether it read anything untracked, itself or through a child.
     pub fn is_untracked(&self) -> bool {
         self.0.untracked
@@ -303,12 +331,8 @@ impl Recorded {
     /// [`Recorded::flat`], in `alloc`.
     pub fn flat_in<A: Allocator>(&self, memo: &Memo, alloc: A) -> Vec<Read, A> {
         let mut rows = Vec::new_in(alloc);
-        let mut callees = task::Set::new();
-        self.each_node(|node| {
-            rows.extend_from_slice(&node.reads);
-            callees.extend(node.callees.iter());
-        });
-        flatten_in(memo, rows, &callees.take(), &|out: &mut dyn fmt::Write| {
+        self.each_node(|node| rows.extend(node.rows()));
+        flatten_in(memo, rows, &[], &|out: &mut dyn fmt::Write| {
             let _ = out.write_str("a piece of work recorded by `blaze_memo::record`");
         })
     }
@@ -327,12 +351,12 @@ impl Recorded {
         }
     }
 
-    /// The heap its own node holds (its rows, entries and children's handles), its children's
-    /// nodes aside.
+    /// The heap its own node holds (its rows and children's handles), its children's nodes
+    /// aside.
     pub fn own_heap_bytes(&self) -> usize {
         size_of::<Node>()
-            + size_of_val(&*self.0.reads)
-            + size_of_val(&*self.0.callees)
+            + size_of_val(&*self.0.inputs)
+            + size_of_val(&*self.0.boundaries)
             + size_of_val(&*self.0.children)
     }
 }
@@ -340,8 +364,8 @@ impl Recorded {
 impl fmt::Debug for Recorded {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Recorded")
-            .field("reads", &self.0.reads.len())
-            .field("callees", &self.0.callees.len())
+            .field("inputs", &self.0.inputs.len())
+            .field("boundaries", &self.0.boundaries.len())
             .field("children", &self.0.children.len())
             .finish()
     }
@@ -446,16 +470,24 @@ pub fn record_readers<T>(memo: &Memo, work: impl FnOnce() -> T) -> Result<(T, Re
     if memo.reads() != Reads::Kept {
         return Err(RecorderOff);
     }
-    let (value, recorded) = record_node(memo, work)?;
+    let frame = task::Run::recorder(memo);
+    let pushed = task::push(&frame);
+    let value = work();
+    let taken = frame.take_reads();
+    let children = frame.take_children();
+    drop(pushed);
     let mut rows: Vec<(Read, Reader), Global> = Vec::new_in(Global);
     let mut asked: Vec<(KindId, u32), Global> = Vec::new_in(Global);
     let mut seen: blaze_hash::HashSet<*const Head, Global> = blaze_hash::HashSet::new_in(Global);
     let mut todo: Vec<(*const Head, u32), Global> = Vec::new_in(Global);
-    // The work's own rows and those of the pieces recorded inside it are the work's.
-    recorded.each_node(|node| {
-        rows.extend(node.reads.iter().map(|read| (*read, Reader::Work)));
-        todo.extend(node.callees.iter().map(|callee| (*callee, ASKED_BY_WORK)));
-    });
+    rows.extend(taken.reads.iter().map(|read| (*read, Reader::Work)));
+    todo.extend(taken.callees.iter().map(|callee| (*callee, ASKED_BY_WORK)));
+    // The pieces recorded inside the work keep their rows flat: they are the work's.
+    for child in &children {
+        child.each_node(|node| rows.extend(node.rows().map(|read| (read, Reader::Work))));
+    }
+    // As in `record_node`: an outer run read what this work read.
+    task::give_recorded(&Recorded::new(memo, taken, children));
     while let Some((entry, asker)) = todo.pop() {
         if !seen.insert(entry) {
             continue;

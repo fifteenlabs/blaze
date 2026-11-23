@@ -245,3 +245,39 @@ fn given_many_times(db: &Db, recorded: &Recorded) -> u32 {
     GIVEN.set(None);
     times
 }
+
+#[blaze_memo::tracked(returns(copy))]
+fn reads_one_fact(db: &dyn Database, at: u32) -> u32 {
+    blaze_memo::read(db.memo(), fact(0));
+    at
+}
+
+/// 5,000 recorded pieces that each ask the same 300 entries, which read one fact between
+/// them, each piece kept (as a solved goal is): a piece keeps that one row, not the 300
+/// entries it asked (12 MB of entry addresses in all, as the solver's caches held 9.7 GiB of
+/// them 30 minutes into fifteen's cold build, bcold42).
+#[test]
+fn a_recorded_piece_keeps_the_rows_its_entries_read_not_the_entries() {
+    const PIECES: u32 = 5_000;
+    const ASKED: u32 = 300;
+    let db = db();
+    for at in 0..ASKED {
+        reads_one_fact(&db, at);
+    }
+    let (bytes, kept) = grown(|| {
+        (0..PIECES)
+            .map(|_| {
+                record_node(db.memo(), || {
+                    for at in 0..ASKED {
+                        reads_one_fact(&db, at);
+                    }
+                })
+                .expect("the recorder is on")
+                .1
+            })
+            .collect::<Vec<Recorded>>()
+    });
+    assert_eq!(kept[0].flat(db.memo()), [Read::from(fact(0))], "a piece lists the one fact its entries read");
+    let most = 6 << 20;
+    assert!(bytes <= most, "{bytes} bytes of heap for {PIECES} kept pieces of {ASKED} entries asked: at most {most}");
+}

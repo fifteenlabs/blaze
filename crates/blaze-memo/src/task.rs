@@ -779,7 +779,6 @@ pub(crate) fn give_recorded(recorded: &Recorded) {
     let mut todo: Vec<&Recorded, Global> = Vec::new_in(Global);
     todo.push(recorded);
     let mut reads = run.reads.borrow_mut();
-    let mut callees = run.callees.borrow_mut();
     let mut rows = 0;
     while let Some(at) = todo.pop() {
         if !taken.seen.insert(at.node()) {
@@ -788,9 +787,10 @@ pub(crate) fn give_recorded(recorded: &Recorded) {
         taken.held.push(at.clone());
         // SAFETY: `at` holds its node.
         let node = unsafe { &*at.node() };
-        reads.extend(node.reads.iter());
-        callees.extend(node.callees.iter());
-        rows += node.reads.len() + node.callees.len();
+        for read in node.rows() {
+            reads.push(read);
+        }
+        rows += node.rows().len();
         todo.extend(node.children.iter());
     }
     crate::counts::rows_replayed(rows);
