@@ -66,7 +66,7 @@ mod tests;
 
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, atomic::Ordering},
     time::Instant,
 };
@@ -2576,8 +2576,9 @@ pub(crate) fn cost_key(unit: &Unit, phase: Option<Phase>) -> blaze_graph::Key {
 /// in a directory of more (a package root holding a vendored tree) is sized by what it read.
 const SOURCE_ENTRIES: usize = 50_000;
 
-/// The bytes of Rust source of `unit`'s target, what its phases' memory is predicted from
-/// (`plane::Plane::push_sized`): every `.rs` file where its modules live by Rust's rule. A
+/// The bytes of Rust source of `unit`'s target, what its phases' cost is predicted from while
+/// their kinds never ran (`plane::Plane::push_sized`, [`super::plane::Prior::Rust`]): every
+/// `.rs` file where its modules live by Rust's rule. A
 /// root named `lib.rs`, `main.rs` or `mod.rs` keeps its modules beside it, so its whole
 /// directory; any other (`build.rs`, `tests/it.rs`, `src/bin/tool.rs`) itself and the
 /// directory of its stem (`tests/it/`). Hidden directories and `target` are not read. A
@@ -2635,6 +2636,79 @@ fn dir_source_bytes(
         }
     }
     seen.insert(dir.to_path_buf(), bytes); // alloc: the directory's count, kept for the build
+    bytes
+}
+
+/// The extensions of the source a build script compiles itself or has a build system compile:
+/// C, C++, their headers, assembly, Objective-C, and Rust (a vendored crate a nested
+/// `cargo build` compiles).
+const NATIVE_SOURCE: &[&str] =
+    &["S", "asm", "c", "c++", "cc", "cpp", "cxx", "h", "hh", "hpp", "hxx", "inc", "m", "mm", "rs", "s"];
+
+/// The bytes of source in the package of `run`, a build script's run, outside its Rust
+/// targets: every file of a [`NATIVE_SOURCE`] extension under its manifest's directory but
+/// where the modules of its units in `units` live ([`source_bytes`]'s rule) and cargo's
+/// directories of targets (`src`, `tests`, `benches`, `examples`). What the script compiles
+/// (cubeb-sys' libcubeb, C++ and the Rust of the backend its CMake builds with a nested
+/// `cargo build`: 2.0 MB; libc's, serde's: none), what its run's cost is predicted from
+/// while no run ended ([`super::plane::Prior::Native`]). Hidden directories and `target`
+/// are not read, at most [`SOURCE_ENTRIES`] entries are; a prediction only, never an input
+/// of what is built, so a directory that can't be read counts 0.
+pub(crate) fn native_source_bytes(run: &Unit, units: &blaze_units::query::Units) -> u64 {
+    let Ok(at) = units.packages.binary_search_by(|it| it.id.as_str().cmp(&run.pkg_id)) else {
+        return 0;
+    };
+    let Some(root) = Path::new(&units.packages[at].manifest_path).parent() else { return 0 };
+    // alloc: the package's module places, once a script's run a plan
+    let mut dirs: Vec<PathBuf> =
+        ["src", "tests", "benches", "examples"].iter().map(|it| root.join(it)).collect();
+    let mut files = Vec::new(); // alloc: as `dirs`
+    for unit in units.graph.units.iter().filter(|it| it.pkg_id == run.pkg_id) {
+        let src = unit.target.src_path.as_path();
+        let Some(dir) = src.parent() else { continue };
+        match src.file_name().and_then(|it| it.to_str()) {
+            Some("lib.rs" | "main.rs" | "mod.rs") => dirs.push(dir.to_path_buf()),
+            _ => {
+                files.push(src.to_path_buf());
+                dirs.extend(src.file_stem().map(|stem| dir.join(stem)));
+            }
+        }
+    }
+    let mut bytes = 0u64;
+    let mut entries = 0usize;
+    // Each directory to read, and whether it is where Rust targets' modules live: there its
+    // Rust is theirs, and only its other source the script's.
+    // alloc: a walk's directories, once a run a plan
+    let mut stack = vec![(root.to_path_buf(), dirs.iter().any(|it| it == root))];
+    'walk: while let Some((at, modules)) = stack.pop() {
+        let Ok(read) = std::fs::read_dir(&at) else { continue };
+        for entry in read.flatten() {
+            entries += 1;
+            if entries > SOURCE_ENTRIES {
+                break 'walk;
+            }
+            let Ok(kind) = entry.file_type() else { continue };
+            let path = entry.path(); // alloc: an entry's path, once a run a plan
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if kind.is_dir() {
+                if !name.starts_with('.') && name != "target" {
+                    let modules = modules || dirs.contains(&path);
+                    stack.push((path, modules));
+                }
+                continue;
+            }
+            let extension = path.extension().and_then(|it| it.to_str());
+            let counts = match extension {
+                Some("rs") => !modules && !files.contains(&path),
+                Some(it) => NATIVE_SOURCE.contains(&it),
+                None => false,
+            };
+            if kind.is_file() && counts {
+                bytes += entry.metadata().map_or(0, |it| it.len());
+            }
+        }
+    }
     bytes
 }
 

@@ -4346,3 +4346,71 @@ fn a_crate_is_finished_at_its_last_units_compile() {
     assert_eq!(finishing.compiled(7), None, "7 is finished once");
     assert_eq!(finishing.compiled(3), None, "3 has no unit");
 }
+
+/// A script's run is sized by the source its package holds outside its Rust targets, what
+/// the script compiles: C and C++ anywhere (`src/` too), and Rust only where no target's
+/// modules live (cubeb-sys' vendored backend, which its CMake builds with a nested `cargo
+/// build`); never its library's modules, its build script, or cargo's `tests/`, `benches/`
+/// and `examples/`, nor a file of another kind. A package whose library's modules are its
+/// root has no Rust of the script's.
+#[test]
+fn a_scripts_run_is_sized_by_the_source_its_package_holds_outside_its_rust_targets() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("cubeb-sys");
+    let write = |path: &str, bytes: usize| {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, vec![b'x'; bytes]).unwrap();
+    };
+    write("Cargo.toml", 1);
+    write("build.rs", 1 << 10);
+    write("src/lib.rs", 2 << 10);
+    write("src/ffi/mod.rs", 4 << 10);
+    write("src/glue.c", 8);
+    write("tests/it.rs", 16 << 10);
+    write("examples/e.rs", 32 << 10);
+    write("libcubeb/src/cubeb.c", 100);
+    write("libcubeb/include/cubeb.h", 200);
+    write("libcubeb/src/backend-rs/src/lib.rs", 400);
+    write("libcubeb/README.md", 64 << 10);
+    write(".git/objects/blob.c", 64 << 10);
+    write("target/debug/out.c", 64 << 10);
+    let at = root.to_string_lossy().into_owned();
+    let id = "registry+https://github.com/rust-lang/crates.io-index#cubeb-sys@0.38.0";
+    let script = target("build-script-build", "custom-build", &format!("{at}/build.rs"));
+    let units = Units {
+        graph: UnitGraph {
+            version: 1,
+            units: vec![
+                unit(id, script.clone(), Mode::Build, &[]),
+                unit(id, script, Mode::RunCustomBuild, &[0]),
+                unit(id, target("cubeb_sys", "lib", &format!("{at}/src/lib.rs")), Mode::Build, &[1]),
+            ],
+            roots: vec![2],
+        },
+        plans: vec![plan("-0001", &[]), plan("-0002", &[]), plan("-0003", &[])],
+        packages: vec![package(id, "cubeb-sys", &at)],
+        lock: None,
+        warnings: Vec::new(),
+        notes: Vec::new(),
+        target_dir: "/w/target".to_owned(),
+        build_dir: "/w/target".to_owned(),
+        finished: String::new(),
+        link_dirs: Vec::new(),
+        native: Vec::new(),
+    };
+    let run = &units.graph.units[1];
+    assert_eq!(super::native_source_bytes(run, &units), 8 + 100 + 200 + 400);
+
+    let mut flat = units.clone();
+    flat.graph.units[2].target.src_path = root.join("lib.rs");
+    write("lib.rs", 1);
+    assert_eq!(
+        super::native_source_bytes(&flat.graph.units[1], &flat),
+        8 + 100 + 200,
+        "a library whose modules are the package's root holds every `.rs` of it"
+    );
+    let mut none = units.clone();
+    none.packages[0].id = "another".to_owned();
+    assert_eq!(super::native_source_bytes(&none.graph.units[1], &none), 0, "no package: 0");
+}

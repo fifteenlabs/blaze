@@ -8444,9 +8444,10 @@ impl<S: Steps> Jobs<S> {
         // alloc: a deps buffer, once per build, reused by every unit
         let mut deps = Vec::new();
         let mut next = first.0;
-        // Each unit's source bytes, what its phases' memory is predicted from
-        // (`Plane::push_sized`): a stat of each `.rs` file under its modules' directories,
-        // once a directory, named so its time is its own (rule 16).
+        // Each unit's source bytes, what its nodes' cost is predicted from while their kinds
+        // never ran (`plane::Prior`): a stat of each `.rs` file under its modules'
+        // directories, once a directory, and of a script's run the native source of its
+        // package (`unit::native_source_bytes`), named so its time is its own (rule 16).
         //
         // Read once a plan of a checkout, not once a build: the walk is of every unit's
         // directories (the standard library's and every dependency's among them: thousands
@@ -8481,21 +8482,16 @@ impl<S: Steps> Jobs<S> {
                 unit.dependencies.iter().map(|dep| NodeId(first.0 + last[dep.index as usize])),
             );
             let phases = phases_of(at, unit);
-            if phases.is_empty() {
-                let task = Task::Loop { kind: loops::SCRIPT_RUN };
-                let learn = super::unit::cost_key(unit, None);
-                w.plane.push_learned(
-                    &mut nodes,
-                    node(NodeKind::ScriptRun, &name, &deps, Pool::Work, None),
-                    task,
-                    learn,
-                );
-                next += 1;
-                continue;
-            }
+            let script = phases.is_empty();
+            // A unit's Rust source, or for a script's run the source its package holds outside
+            // its Rust targets: what its nodes cost while their kinds never ran
+            // ([`super::plane::Prior`]).
             let source = match sizes[at] {
                 u64::MAX => {
-                    let read = sizing.in_scope(|| super::unit::source_bytes(unit, &mut seen));
+                    let read = sizing.in_scope(|| match script {
+                        true => super::unit::native_source_bytes(unit, &input.units),
+                        false => super::unit::source_bytes(unit, &mut seen),
+                    });
                     // Never the mark of a unit not sized: one of that many bytes reads again.
                     sizes[at] = read.min(u64::MAX - 1);
                     sized += 1;
@@ -8503,6 +8499,19 @@ impl<S: Steps> Jobs<S> {
                 }
                 kept => kept,
             };
+            if script {
+                let task = Task::Loop { kind: loops::SCRIPT_RUN };
+                let learn = super::unit::cost_key(unit, None);
+                w.plane.push_script(
+                    &mut nodes,
+                    node(NodeKind::ScriptRun, &name, &deps, Pool::Work, None),
+                    task,
+                    learn,
+                    source,
+                );
+                next += 1;
+                continue;
+            }
             let base = next;
             let of = |phase: Phase| {
                 let index = phases

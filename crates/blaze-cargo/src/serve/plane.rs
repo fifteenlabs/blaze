@@ -54,6 +54,48 @@ pub mod loops {
     pub const SCRIPT_RUN: TaskKind = TaskKind(0x2_0001);
 }
 
+/// What a node is, for its cost while the predictor has never seen a task of its kind run
+/// (docs/v2/plan/design/scheduler.md §6: priority is the path of expected cost). A cold home
+/// has learned nothing, and a flat cost for every node (the history's millisecond for a kind
+/// never seen) made the critical path a count of nodes: fifteen's cold build started
+/// cubeb-sys' build script, whose nested `cargo build` runs minutes, at 26 minutes, after
+/// every node of a longer chain, beside the build's peak (bcold52), since its chain to the
+/// program is short. Its bytes of input say more: a unit's Rust is work for each of its
+/// phases, and the C, C++, assembly or vendored Rust a package holds outside its Rust targets
+/// is what its build script compiles, at a cost per byte of another order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Prior {
+    /// A unit's phase, of `bytes` of its target's Rust source (`unit::source_bytes`).
+    Rust { bytes: u64 },
+    /// A build script's run, of `bytes` of source its package holds outside its Rust
+    /// targets' modules (`unit::native_source_bytes`).
+    Native { bytes: u64 },
+}
+
+impl Prior {
+    /// A phase's time a byte of its unit's Rust: fifteen's cold build ran about 27,500
+    /// thread-seconds over 395 MB of Rust in four phases a unit (bcold52), about 17 ns a
+    /// byte a phase.
+    pub const RUST_NS_PER_BYTE: u64 = 20;
+    /// A run's time a byte of its package's native source: boring-sys' run of CMake over
+    /// BoringSSL's 23 MB of C, C++ and assembly took 359 s in a cold build (16 µs a byte),
+    /// cubeb-sys' (CMake, then a nested `cargo build` of its vendored Rust) 130 s alone and
+    /// over 400 s in a cold build for 2 MB: 10 µs a byte, 500 times a Rust phase's, is the
+    /// lower of the two.
+    pub const NATIVE_NS_PER_BYTE: u64 = 10_000;
+
+    /// Its cost in nanoseconds, the predictor's unit; none for no bytes (a directory that
+    /// could not be read, a script with nothing to compile), which the kind's prediction
+    /// stands for.
+    pub fn ns(self) -> Option<u64> {
+        let (bytes, rate) = match self {
+            Prior::Rust { bytes } => (bytes, Self::RUST_NS_PER_BYTE),
+            Prior::Native { bytes } => (bytes, Self::NATIVE_NS_PER_BYTE),
+        };
+        (bytes > 0).then(|| bytes.saturating_mul(rate))
+    }
+}
+
 /// What a thread task came to: how the plane settles its node, and its value for the loop.
 pub struct Did<T> {
     pub outcome: Outcome,
@@ -916,7 +958,7 @@ impl<W: Work, P: Predict> Plane<W, P> {
     /// When `fresh` has all the nodes it was made for, or `task` is [`Task::Gone`].
     pub fn push(&self, fresh: &mut Fresh, node: NodeRef<'_>, task: Task) -> NodeId {
         let learn = node.key;
-        self.push_predicted(fresh, node, task, learn)
+        self.push_predicted(fresh, node, task, learn, None)
     }
 
     /// The next node of `fresh`, as [`Plane::push`], but with the cost `node` says and no
@@ -958,17 +1000,19 @@ impl<W: Work, P: Predict> Plane<W, P> {
             "node {} is given a key of the plane's beside the one it learns by",
             node.name
         );
-        self.push_predicted(fresh, node, task, Some(learn))
+        self.push_predicted(fresh, node, task, Some(learn), None)
     }
 
     /// The next node of `fresh`, its cost predicted by `learn` (or its kind alone), which its
-    /// run then teaches ([`Plane::key`]).
+    /// run then teaches ([`Plane::key`]); while its kind has never run, by `prior`, what the
+    /// node is, where it says ([`Prior::ns`]).
     fn push_predicted(
         &self,
         fresh: &mut Fresh,
         mut node: NodeRef<'_>,
         task: Task,
         learn: Option<Key>,
+        prior: Option<Prior>,
     ) -> NodeId {
         assert!(
             (fresh.tasks.len() as u32) < fresh.count,
@@ -979,7 +1023,7 @@ impl<W: Work, P: Predict> Plane<W, P> {
             Task::Thread { kind, .. } | Task::Loop { kind } => kind,
             Task::Gone => panic!("node {} is pushed with no task", node.name),
         };
-        if let Some(cost) = self.predict.predict(kind, learn).cost {
+        if let Some(cost) = self.predicted(kind, learn, prior) {
             node.cost = cost;
         }
         fresh.tasks.push(task);
@@ -987,10 +1031,20 @@ impl<W: Work, P: Predict> Plane<W, P> {
         fresh.nodes.push(node)
     }
 
+    /// What a node of `kind` taught by `learn` is predicted to cost: what the predictor
+    /// learned of its key or its kind, or, of a kind it never saw run, `prior`'s cost when
+    /// there is one. A key is learned only with its kind ([`Predict::measured`] of no key), so
+    /// a kind never seen has no key that was.
+    fn predicted(&self, kind: TaskKind, learn: Option<Key>, prior: Option<Prior>) -> Option<u64> {
+        match prior.and_then(Prior::ns) {
+            Some(ns) if !self.predict.measured(kind, None) => Some(ns),
+            _ => self.predict.predict(kind, learn).cost,
+        }
+    }
+
     /// The next node of `fresh`, a phase of a unit, predicted and taught by `learn` as
-    /// [`Plane::push_learned`] is. `_source`, the unit's bytes of Rust source, is read by
-    /// nothing since memory forecasts were deleted (2026-11-13): its caller's sizing walk is
-    /// the next to go.
+    /// [`Plane::push_learned`] is; `source`, the unit's bytes of Rust source, is its
+    /// [`Prior::Rust`] while its kind has never run.
     ///
     /// # Panics
     ///
@@ -1001,9 +1055,38 @@ impl<W: Work, P: Predict> Plane<W, P> {
         node: NodeRef<'_>,
         task: Task,
         learn: Key,
-        _source: u64,
+        source: u64,
     ) -> NodeId {
-        self.push_learned(fresh, node, task, learn)
+        assert!(
+            node.key.is_none(),
+            "node {} is given a key of the plane's beside the one it learns by",
+            node.name
+        );
+        self.push_predicted(fresh, node, task, Some(learn), Some(Prior::Rust { bytes: source }))
+    }
+
+    /// The next node of `fresh`, a build script's run, predicted and taught by `learn` as
+    /// [`Plane::push_learned`] is; `native`, the bytes of source its package holds outside
+    /// its Rust targets (`unit::native_source_bytes`), is its [`Prior::Native`] while no run
+    /// has ended.
+    ///
+    /// # Panics
+    ///
+    /// As [`Plane::push_learned`].
+    pub fn push_script(
+        &self,
+        fresh: &mut Fresh,
+        node: NodeRef<'_>,
+        task: Task,
+        learn: Key,
+        native: u64,
+    ) -> NodeId {
+        assert!(
+            node.key.is_none(),
+            "node {} is given a key of the plane's beside the one it learns by",
+            node.name
+        );
+        self.push_predicted(fresh, node, task, Some(learn), Some(Prior::Native { bytes: native }))
     }
 
     /// The kind of node `id`'s task, while the plane holds it and it has not settled.
@@ -1018,7 +1101,8 @@ impl<W: Work, P: Predict> Plane<W, P> {
     /// codegen, or [`kinds::PROGRAM_LINK`], its link), task `arg` of the batch's work. Its cost
     /// is predicted and taught by `program`, the key of that part of the program, which the
     /// plane never sees: the node has no key, so nothing single-flights or memoizes it by that.
-    /// `_source` is read by nothing, as [`Plane::push_sized`]'s.
+    /// `_source` is read by nothing: a program's build is of every function it reaches, in
+    /// every crate, which its own unit's bytes do not measure, so it has no [`Prior`].
     ///
     /// # Panics
     ///
@@ -2080,6 +2164,106 @@ mod tests {
         let record =
             plane.predict().record(kinds::PROGRAM, &program).expect("its runs teach its key");
         assert_eq!(record.seen, 2);
+    }
+
+    /// The node a cold plane (a history that saw nothing run) starts first of two chains on
+    /// one thread: a build script's run whose package holds `native` bytes of C (then one
+    /// small phase after it), or four phases of 100,000 bytes of Rust each (2 ms each). Each
+    /// node's cost is its [`Prior`]; a flat cost a node made the run's chain the shorter by
+    /// count.
+    fn first_started_cold(native: u64) -> &'static str {
+        fn node<'a>(kind: NodeKind, name: &'a str, deps: &'a [NodeId]) -> NodeRef<'a> {
+            NodeRef { kind, name, deps, pool: Pool::Work, cost: 1, key: None }
+        }
+        let config = PlaneConfig { io: 1, work: 1 };
+        let history = blaze_history::History::new(blaze_history::Config::default());
+        let mut plane = Plane::new(config, history, Runner::Inline(Inline::new(6))).unwrap();
+        let request = plane.open(Duration::ZERO, true, false);
+        let mut fresh = plane.fresh(6, 64, 5);
+        let first = fresh.first().0;
+        let learn = |at: u8| Key([at; 32]);
+        let run = plane.push_script(
+            &mut fresh,
+            node(NodeKind::ScriptRun, "script run", &[]),
+            Task::Loop { kind: loops::SCRIPT_RUN },
+            learn(1),
+            native,
+        );
+        let after = [run];
+        plane.push_sized(
+            &mut fresh,
+            node(NodeKind::Names, "after the run", &after),
+            Task::Thread { kind: kinds::UNIT_NAMES, arg: 1 },
+            learn(2),
+            1,
+        );
+        let chain: Vec<[NodeId; 1]> = (0..3).map(|at| [NodeId(first + 2 + at)]).collect();
+        for at in 0..4u32 {
+            let deps: &[NodeId] = match at {
+                0 => &[],
+                _ => &chain[at as usize - 1],
+            };
+            plane.push_sized(
+                &mut fresh,
+                node(NodeKind::Names, "chain", deps),
+                Task::Thread { kind: kinds::UNIT_BODIES, arg: 2 + at },
+                learn(3 + at as u8),
+                100_000,
+            );
+        }
+        plane.add(Duration::ZERO, request, fresh, Some(Each(built)), false).unwrap();
+        let mut happened = Vec::new();
+        loop {
+            plane.poll(Duration::ZERO);
+            plane.happened(&mut happened);
+            for it in happened.drain(..) {
+                match it {
+                    Happened::Run { id } if id == run => return "the script's run",
+                    Happened::Started { id } if id == NodeId(first + 2) => return "the chain",
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// The invariant: in a cold plane, a build script's run whose package holds source to
+    /// compile (C, C++, a vendored crate) is predicted by those bytes, not as one node like
+    /// any other, so a chain behind it starts first however few nodes it has: fifteen's cold
+    /// build started cubeb-sys' run (CMake, then a nested `cargo build`, minutes) at 26
+    /// minutes, beside the build's peak, behind every longer chain of the plan (bcold52).
+    /// Control: a run whose package holds nothing to compile has no prior and costs what
+    /// the history says of a kind never seen, and the longer chain goes first.
+    #[test]
+    fn a_cold_plane_starts_the_chain_of_a_script_with_native_source_to_compile_first() {
+        assert_eq!(first_started_cold(1 << 20), "the script's run");
+        assert_eq!(first_started_cold(0), "the chain");
+    }
+
+    /// A node's prior is its cost only while its kind never ran: once one did, what the
+    /// history learned predicts it, as for every other node.
+    #[test]
+    fn a_prior_stands_only_for_a_kind_never_seen() {
+        let config = PlaneConfig { io: 1, work: 1 };
+        let mut history = blaze_history::History::new(blaze_history::Config::default());
+        let plane = Plane::<Next, _>::new(
+            config.clone(),
+            blaze_history::History::new(blaze_history::Config::default()),
+            Runner::Inline(Inline::new(7)),
+        )
+        .unwrap();
+        let prior = Some(Prior::Native { bytes: 1 << 20 });
+        assert_eq!(
+            plane.predicted(loops::SCRIPT_RUN, None, prior),
+            Some((1 << 20) * Prior::NATIVE_NS_PER_BYTE)
+        );
+        history.observe(loops::SCRIPT_RUN, None, 3_000, 0);
+        let plane = Plane::<Next, _>::new(config, history, Runner::Inline(Inline::new(7))).unwrap();
+        assert_eq!(plane.predicted(loops::SCRIPT_RUN, None, prior), Some(3_000));
+        assert_eq!(
+            plane.predicted(kinds::UNIT_NAMES, None, Some(Prior::Rust { bytes: 0 })),
+            Some(blaze_history::Config::default().unseen_ns),
+            "no bytes is no prior"
+        );
     }
 
     /// The invariant: a plane numbered later asks for its first number at its first open and
