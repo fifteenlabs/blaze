@@ -514,7 +514,7 @@ fn execute<'db, Q: Query>(
             }
             let boundary = boundary_local(memo, slot, Q::KIND);
             let entry = with_local(slot, |local| -> *const Entry<Q::Key, Q::Value> {
-                let lists = Lists::in_arena(slot, local, &taken.reads, &taken.callees);
+                let lists = Lists::in_arena(slot, local, &taken.reads, &taken.callees, taken.nodes);
                 local.alloc(Entry {
                     head: Head::listed(hash, Q::KIND, lists, boundary.map_or(0, |(_, at)| at)),
                     key: *key,

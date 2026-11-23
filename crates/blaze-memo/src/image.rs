@@ -481,7 +481,7 @@ pub(crate) fn probe<'db, K: Copy + Eq + Debug + crate::Home + 'static, V: 'stati
         let mut rows = Vec::with_capacity_in(reads.len(), Global);
         rows.extend(reads.iter().map(|fact| Read::Input { kind: KindId::of(&crate::IMAGE_FACT), fact: *fact }));
         let entry = with_local(slot, |local| -> *const Entry<K, V> {
-            let lists = crate::record::Lists::in_arena(slot, local, &rows, &[]);
+            let lists = crate::record::Lists::in_arena(slot, local, &rows, &[], Vec::new_in(std::alloc::Global));
             let at = boundary.map_or(0, |(_, at)| at);
             local.alloc(Entry { head: Head::listed(hash, kind, lists, at), key: *key, value })
         });

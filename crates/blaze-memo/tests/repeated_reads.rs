@@ -281,3 +281,42 @@ fn a_recorded_piece_keeps_the_rows_its_entries_read_not_the_entries() {
     let most = 6 << 20;
     assert!(bytes <= most, "{bytes} bytes of heap for {PIECES} kept pieces of {ASKED} entries asked: at most {most}");
 }
+
+std::thread_local! {
+    static BIG: std::cell::RefCell<Option<Recorded>> = const { std::cell::RefCell::new(None) };
+}
+
+#[blaze_memo::tracked(returns(copy))]
+fn solves_through_the_big_piece(db: &dyn Database, at: u32) -> u32 {
+    let recorded = BIG.with_borrow(|it| it.clone().expect("a piece to replay"));
+    replay_recorded(db.memo(), &recorded);
+    at
+}
+
+/// 2,000 entries whose runs were each given the same recorded piece of 2,000 rows (a solved
+/// goal hit by each body that needs it): each entry's lists name the piece, they do not copy
+/// its rows (2,000 x 2,000 rows, 288 MB of the arena, as borrowck's lists held 48 M rows of
+/// replayed goals 7,600 units into fifteen's cold build). Each entry still lists every row.
+#[test]
+fn entries_given_one_recorded_piece_name_it_and_keep_its_rows_once() {
+    const ENTRIES: u32 = 2_000;
+    const ROWS: u32 = 2_000;
+    let db = db();
+    let ((), big) = record_node(db.memo(), || {
+        for n in 0..ROWS {
+            blaze_memo::read(db.memo(), fact(n));
+        }
+    })
+    .expect("the recorder is on");
+    BIG.set(Some(big));
+    let before = db.memo().held();
+    for at in 0..ENTRIES {
+        solves_through_the_big_piece(&db, at);
+    }
+    let held = db.memo().held() - before;
+    let most = 4 << 20;
+    assert!(held <= most, "{held} bytes of arena for {ENTRIES} entries given one piece of {ROWS} rows: at most {most}");
+    let ((), rows) = record(db.memo(), || _ = solves_through_the_big_piece(&db, ENTRIES - 1)).expect("on");
+    assert_eq!(rows.len(), ROWS as usize, "an entry given the piece lists its rows");
+    BIG.set(None);
+}

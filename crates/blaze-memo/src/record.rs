@@ -231,9 +231,8 @@ pub fn record_node<T>(memo: &Memo, work: impl FnOnce() -> T) -> Result<(T, Recor
     let pushed = task::push(&frame);
     let value = work();
     let taken = frame.take_reads();
-    let children = frame.take_children();
     drop(pushed);
-    let recorded = Recorded::new(memo, taken, children);
+    let recorded = Recorded::new(memo, taken);
     // An outer run read what this work read: a recorder keeps it as a child, a query's run
     // takes its rows as though read there.
     task::give_recorded(&recorded);
@@ -284,8 +283,9 @@ impl Recorded {
     /// The node of a recorder's `taken` rows and entries and its `children`: its own flat
     /// list (what it read itself and through the entries it asked), kept compact, and its
     /// children named.
-    fn new(memo: &Memo, taken: task::Taken, children: Vec<Recorded, Global>) -> Recorded {
-        let rows = flatten_in(memo, taken.reads, &taken.callees, &|out: &mut dyn fmt::Write| {
+    fn new(memo: &Memo, taken: task::Taken) -> Recorded {
+        let children = taken.nodes;
+        let rows = flatten_in(memo, taken.reads, &taken.callees, &[], &|out: &mut dyn fmt::Write| {
             let _ = out.write_str("a piece of work recorded by `blaze_memo::record`");
         });
         let untracked = rows.iter().any(|read| read.is_untracked()) || children.iter().any(Recorded::is_untracked);
@@ -332,23 +332,14 @@ impl Recorded {
     pub fn flat_in<A: Allocator>(&self, memo: &Memo, alloc: A) -> Vec<Read, A> {
         let mut rows = Vec::new_in(alloc);
         self.each_node(|node| rows.extend(node.rows()));
-        flatten_in(memo, rows, &[], &|out: &mut dyn fmt::Write| {
+        flatten_in(memo, rows, &[], &[], &|out: &mut dyn fmt::Write| {
             let _ = out.write_str("a piece of work recorded by `blaze_memo::record`");
         })
     }
 
     /// Calls `each` with it and every node below it, each once.
-    pub(crate) fn each_node(&self, mut each: impl FnMut(&Node)) {
-        let mut seen: blaze_hash::HashSet<*const Node, Global> = blaze_hash::HashSet::new_in(Global);
-        let mut todo: Vec<&Recorded, Global> = Vec::new_in(Global);
-        todo.push(self);
-        while let Some(at) = todo.pop() {
-            if !seen.insert(at.node()) {
-                continue;
-            }
-            each(&at.0);
-            todo.extend(at.0.children.iter());
-        }
+    pub(crate) fn each_node(&self, each: impl FnMut(&Node)) {
+        each_node_of(std::slice::from_ref(self), each);
     }
 
     /// The heap its own node holds (its rows and children's handles), its children's nodes
@@ -358,6 +349,20 @@ impl Recorded {
             + size_of_val(&*self.0.inputs)
             + size_of_val(&*self.0.boundaries)
             + size_of_val(&*self.0.children)
+    }
+}
+
+/// Calls `each` with every node of `roots` and below them, each once.
+pub(crate) fn each_node_of(roots: &[Recorded], mut each: impl FnMut(&Node)) {
+    let mut seen: blaze_hash::HashSet<*const Node, Global> = blaze_hash::HashSet::new_in(Global);
+    let mut todo: Vec<&Recorded, Global> = Vec::new_in(Global);
+    todo.extend(roots.iter());
+    while let Some(at) = todo.pop() {
+        if !seen.insert(at.node()) {
+            continue;
+        }
+        each(&at.0);
+        todo.extend(at.0.children.iter());
     }
 }
 
@@ -474,7 +479,6 @@ pub fn record_readers<T>(memo: &Memo, work: impl FnOnce() -> T) -> Result<(T, Re
     let pushed = task::push(&frame);
     let value = work();
     let taken = frame.take_reads();
-    let children = frame.take_children();
     drop(pushed);
     let mut rows: Vec<(Read, Reader), Global> = Vec::new_in(Global);
     let mut asked: Vec<(KindId, u32), Global> = Vec::new_in(Global);
@@ -483,11 +487,9 @@ pub fn record_readers<T>(memo: &Memo, work: impl FnOnce() -> T) -> Result<(T, Re
     rows.extend(taken.reads.iter().map(|read| (*read, Reader::Work)));
     todo.extend(taken.callees.iter().map(|callee| (*callee, ASKED_BY_WORK)));
     // The pieces recorded inside the work keep their rows flat: they are the work's.
-    for child in &children {
-        child.each_node(|node| rows.extend(node.rows().map(|read| (read, Reader::Work))));
-    }
+    each_node_of(&taken.nodes, |node| rows.extend(node.rows().map(|read| (read, Reader::Work))));
     // As in `record_node`: an outer run read what this work read.
-    task::give_recorded(&Recorded::new(memo, taken, children));
+    task::give_recorded(&Recorded::new(memo, taken));
     while let Some((entry, asker)) = todo.pop() {
         if !seen.insert(entry) {
             continue;
@@ -502,6 +504,7 @@ pub fn record_readers<T>(memo: &Memo, work: impl FnOnce() -> T) -> Result<(T, Re
         let Some(lists) = head.lists() else { continue };
         let reader = Reader::Query { kind: KindId(head.kind), key_hash: head.hash, at };
         rows.extend(lists.direct().map(|read| (read, reader)));
+        each_node_of(lists.nodes(), |node| rows.extend(node.rows().map(|read| (read, reader))));
         todo.extend(lists.callees().iter().map(|callee| (*callee, at)));
     }
     rows.sort_unstable();
@@ -540,6 +543,9 @@ pub(crate) struct Lists {
     /// Each entry asked that is not a boundary, once, ordered by address (only to merge
     /// duplicates: nothing is output in this order).
     callees: *const [*const Head],
+    /// The recorded pieces of work (solved goals) its run was given, each once, their rows
+    /// kept with them: a box in the arena, dropped with it. Null when none.
+    nodes: *const Box<[Recorded], Global>,
     /// The flat list ([`Flat`]), null until made.
     flat: AtomicPtr<Flat>,
 }
@@ -570,8 +576,9 @@ impl Lists {
         local: &blaze_mem::ArenaLocal<'_>,
         reads: &[Read],
         callees: &[*const Head],
+        nodes: Vec<Recorded, Global>,
     ) -> *const Lists {
-        if reads.is_empty() && callees.is_empty() {
+        if reads.is_empty() && callees.is_empty() && nodes.is_empty() {
             return ptr::null();
         }
         let split = reads.partition_point(|read| matches!(read, Read::Input { .. }));
@@ -582,13 +589,28 @@ impl Lists {
             Read::Input { .. } => unreachable!("a direct list is sorted: its input rows come first"),
         });
         let callees: *const [*const Head] = local.alloc_slice_copy(callees);
+        let nodes: *const Box<[Recorded], Global> = if nodes.is_empty() {
+            ptr::null()
+        } else {
+            let at: *const Box<[Recorded], Global> = local.alloc(nodes.into_boxed_slice());
+            // SAFETY: just placed in `slot`'s arena, listed once, never moved out.
+            unsafe { slot.drop_owned(at) };
+            at
+        };
         local.alloc(Lists {
             slot: ptr::from_ref(slot),
             inputs,
             boundaries,
             callees,
+            nodes,
             flat: AtomicPtr::new(ptr::null_mut()),
         })
+    }
+
+    /// The recorded pieces its run was given.
+    pub(crate) fn nodes(&self) -> &[Recorded] {
+        // SAFETY: in `slot`'s arena with these lists, dropped only with it.
+        unsafe { self.nodes.as_ref() }.map_or(&[], |it| &**it)
     }
 
     /// The direct rows: the input rows, then the boundary rows, sorted as the run's list was.
@@ -634,12 +656,12 @@ impl Lists {
         if let Some(made) = self.made() {
             return made;
         }
-        if self.callees().is_empty() && self.boundaries().is_empty() {
+        if self.callees().is_empty() && self.boundaries().is_empty() && self.nodes().is_empty() {
             return self.inputs();
         }
         let mut rows = Vec::new_in(Global);
         rows.extend(self.direct());
-        let rows = flatten_in(memo, rows, self.callees(), named);
+        let rows = flatten_in(memo, rows, self.callees(), self.nodes(), named);
         // SAFETY: the lists' own arena, alive while the lists are.
         let slot = unsafe { &*self.slot };
         let made = with_local(slot, |local| -> *mut Flat {
@@ -704,8 +726,13 @@ fn flatten_in<A: Allocator>(
     memo: &Memo,
     mut rows: Vec<Read, A>,
     callees: &[*const Head],
+    nodes: &[Recorded],
     named: &dyn Fn(&mut dyn fmt::Write),
 ) -> Vec<Read, A> {
+    // The recorded pieces reached, from `nodes` and the entries' lists: their rows are added
+    // once each, after the walk.
+    let mut pieces: Vec<Recorded, Global> = Vec::new_in(Global);
+    pieces.extend_from_slice(nodes);
     if !callees.is_empty() {
         let mut seen: blaze_hash::HashSet<*const Head, Global> = blaze_hash::HashSet::new_in(Global);
         let mut todo: Vec<*const Head, Global> = Vec::new_in(Global);
@@ -734,8 +761,18 @@ fn flatten_in<A: Allocator>(
             }
             rows.extend(lists.direct());
             todo.extend_from_slice(lists.callees());
+            pieces.extend_from_slice(lists.nodes());
         }
     }
+    let mut compact_at = rows.len().max(FLAT_COMPACT_FROM) * 2;
+    each_node_of(&pieces, |node| {
+        rows.extend(node.rows());
+        if rows.len() >= compact_at {
+            rows.sort_unstable();
+            rows.dedup();
+            compact_at = (rows.len() * 2).max(FLAT_COMPACT_FROM);
+        }
+    });
     rows.sort_unstable();
     rows.dedup();
     one_digest_each(&rows, named);
@@ -792,7 +829,7 @@ mod tests {
         }));
         reads.sort_unstable();
         let before = slot.allocated();
-        let lists = with_local(&slot, |local| Lists::in_arena(&slot, local, &reads, &[]));
+        let lists = with_local(&slot, |local| Lists::in_arena(&slot, local, &reads, &[], Vec::new_in(std::alloc::Global)));
         let taken = slot.allocated() - before;
         // SAFETY: just made in `slot`'s arena, which lives to the end of the test.
         let lists = unsafe { &*lists };
