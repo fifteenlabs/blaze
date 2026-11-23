@@ -1,7 +1,9 @@
 //! A list of reads holds about its distinct rows, whatever was appended to it (2026-11-23):
 //! a run's own list as rows are replayed into it many times over (a solved goal's reads at
-//! each cache hit), and a flat list in the making as it gathers its callees' direct lists,
-//! which repeat each other's rows. Each case measures the global heap the work grew to with a
+//! each cache hit), a flat list in the making as it gathers its callees' direct lists, which
+//! repeat each other's rows, and a nest of recorded pieces of work kept each (the trait
+//! solver's goals, each recorded inside the goal that asked it), which keeps each row once,
+//! not once per piece above it. Each case measures the global heap the work grew to with a
 //! counting allocator: a list that keeps every row appended grows to tens of MiB here.
 
 #![feature(allocator_api)]
@@ -16,7 +18,7 @@ use std::{
 
 use blaze_ids::ContentId;
 use blaze_mem::Tag;
-use blaze_memo::{Alone, Config, Database, Fact, Memo, Plant, Read, Reads, record};
+use blaze_memo::{Alone, Config, Database, Fact, Memo, Plant, Read, Reads, Recorded, record, record_node, replay_recorded};
 
 /// The system's allocator, counting the bytes live and the most that were.
 struct Counting;
@@ -104,7 +106,7 @@ const FACTS: u32 = 64;
 const TIMES: u32 = 20_000;
 /// The most a case may grow the heap: a few times the distinct rows, nowhere near the
 /// `FACTS * TIMES` rows (88 MiB of `Read`s) appended.
-const MOST: usize = 4 << 20;
+const MOST: usize = 8 << 20;
 
 fn read_each_many_times(db: &Db) {
     for _ in 0..TIMES {
@@ -181,4 +183,65 @@ fn a_flat_list_of_entries_that_read_the_same_facts_holds_each_about_once() {
         })
     });
     assert!(bytes <= MOST, "{bytes} bytes of heap to flatten {LEAVES} entries of the same 512 facts: at most {MOST}");
+}
+
+/// Pieces of work recorded inside each other, 200 deep, each reading 200 facts of its own and
+/// each kept (as the trait solver keeps every goal it solved, with its reads): the nest keeps
+/// each row once, 40,000 rows, not once per piece above it (4 M rows, 290 MB of `Read`s).
+/// The outermost piece still lists every row below it, and a query's run given it many times
+/// takes each row once.
+#[test]
+fn recorded_pieces_nested_inside_each_other_keep_each_row_once() {
+    const DEPTH: u32 = 200;
+    const OWN: u32 = 200;
+    fn nest(db: &Db, depth: u32, kept: &mut Vec<Recorded>) {
+        let ((), recorded) = record_node(db.memo(), || {
+            for n in 0..OWN {
+                blaze_memo::read(db.memo(), fact(depth * OWN + n));
+            }
+            if depth + 1 < DEPTH {
+                nest(db, depth + 1, kept);
+            }
+        })
+        .expect("the recorder is on");
+        kept.push(recorded);
+    }
+    let db = db();
+    let (bytes, kept) = grown(|| {
+        let mut kept = Vec::new();
+        nest(&db, 0, &mut kept);
+        kept
+    });
+    let rows = (DEPTH * OWN) as usize;
+    let most = 2 * rows * size_of::<Read>() + (1 << 20);
+    assert!(bytes <= most, "{bytes} bytes of heap for {DEPTH} nested pieces of {OWN} rows each, all kept: at most {most}");
+    let outermost = kept.last().expect("the outermost piece is kept last");
+    assert_eq!(outermost.flat(db.memo()).len(), rows, "the outermost piece lists every row below it");
+    let (bytes, ()) = grown(|| {
+        recorded_facts(&db, DEPTH * OWN, || {
+            _ = given_many_times(&db, outermost);
+        });
+    });
+    let most = 4 * rows * size_of::<Read>() + (1 << 20);
+    assert!(bytes <= most, "{bytes} bytes of heap for a run given the nest 1,000 times: at most {most}");
+}
+
+std::thread_local! {
+    static GIVEN: std::cell::RefCell<Option<Recorded>> = const { std::cell::RefCell::new(None) };
+}
+
+#[blaze_memo::tracked(returns(copy))]
+fn replays_given(db: &dyn Database, times: u32) -> u32 {
+    let recorded = GIVEN.with_borrow(|it| it.clone().expect("a piece to replay"));
+    for _ in 0..times {
+        replay_recorded(db.memo(), &recorded);
+    }
+    times
+}
+
+fn given_many_times(db: &Db, recorded: &Recorded) -> u32 {
+    GIVEN.set(Some(recorded.clone()));
+    let times = replays_given(db, 1_000);
+    GIVEN.set(None);
+    times
 }

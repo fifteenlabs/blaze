@@ -115,8 +115,8 @@ pub use keep::{keep, keep_iter, keep_owned, keep_slice, keep_str};
 pub use memo::{Builder, Config, Dead, Epoch, Inputs, Live, Memo, Next, NextRefused, Plant, Reads};
 pub use pass::Pass;
 pub use record::{
-    AROUND_INPUTS, IMAGE_FACT, KindId, Read, Reader, Readers, RecorderOff, UNTRACKED, read, read_untracked,
-    record, record_in, record_readers, unrecorded,
+    AROUND_INPUTS, IMAGE_FACT, KindId, Read, Reader, Readers, Recorded, RecorderOff, UNTRACKED,
+    read, read_untracked, record, record_in, record_node, record_readers, replay_recorded, unrecorded,
 };
 pub use resident::Resident;
 pub use task::register;

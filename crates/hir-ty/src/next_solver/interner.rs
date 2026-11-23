@@ -679,18 +679,25 @@ pub struct Tracked<T: fmt::Debug + Clone> {
     reads: Option<Reads>,
 }
 
-/// What a piece of solving read, as blaze-memo's recorder listed it: sorted, deduplicated and
-/// shared, so a cache that keeps an answer for every query of the snapshot keeps its list once.
-/// Its rows name entries of this snapshot (`Read::Query`'s key), so it is kept only in a cache
+/// What a piece of solving read, as blaze-memo's recorder kept it ([`blaze_memo::Recorded`]):
+/// the rows it read itself, the entries it asked and the goals solved or replayed inside it,
+/// each named, not copied; shared, so a cache that keeps an answer for every query of the
+/// snapshot keeps its list once. Its entries are of this snapshot, so it is kept only in a cache
 /// a later snapshot starts over or carries with those entries' arenas (`tls_cache`).
+///
+/// Every goal the solver computes is recorded inside the goal that asked it: kept as a flat
+/// list each, a goal's list repeated every row of the goals below it, and solving one body of
+/// fifteen's slackdb grew the global heap by 7 GiB in 25 s, the cold build's kill at 84 GiB
+/// (bcold40, bcold41: flatten_in 17.6 GiB and the solver's lists 15 GiB allocated in its last
+/// 20 s).
 #[derive(Clone, Debug)]
-pub struct Reads(std::sync::Arc<[blaze_memo::Read]>);
+pub struct Reads(blaze_memo::Recorded);
 
 impl Reads {
-    /// The rows, sorted and deduplicated, as the recorder listed them.
-    #[inline]
-    pub fn rows(&self) -> &[blaze_memo::Read] {
-        &self.0
+    /// The rows, sorted and deduplicated: everything it read, through the goals and entries
+    /// below it. Made each time it is asked for.
+    pub fn flat(&self, db: &Db) -> Vec<blaze_memo::Read> {
+        self.0.flat(blaze_memo::Database::memo(db))
     }
 }
 
@@ -717,11 +724,11 @@ pub(crate) fn recorded<T>(db: &Db, work: impl FnOnce() -> T) -> (T, Option<Reads
     let memo = blaze_memo::Database::memo(db);
     let marks = UNSHAREABLE_MARKS.with(std::cell::Cell::get);
     let mut work = Some(work);
-    match blaze_memo::record(memo, || (work.take().expect("`record` runs its work once"))()) {
-        Ok((value, reads)) => {
+    match blaze_memo::record_node(memo, || (work.take().expect("`record` runs its work once"))()) {
+        Ok((value, recorded)) => {
             let shareable = UNSHAREABLE_MARKS.with(std::cell::Cell::get) == marks
-                && !reads.iter().any(|read| read.is_untracked());
-            (value, shareable.then(|| Reads(std::sync::Arc::from(reads))))
+                && !recorded.is_untracked();
+            (value, shareable.then(|| Reads(recorded)))
         }
         Err(blaze_memo::RecorderOff) => {
             (work.take().expect("`record` refused before running its work")(), None)
@@ -733,9 +740,7 @@ pub(crate) fn recorded<T>(db: &Db, work: impl FnOnce() -> T) -> (T, Option<Reads
 /// and every [`recorded`] frame open in it, takes them.
 pub(crate) fn replay(db: &Db, reads: &Reads) {
     let memo = blaze_memo::Database::memo(db);
-    for &read in reads.0.iter() {
-        blaze_memo::read(memo, read);
-    }
+    blaze_memo::replay_recorded(memo, &reads.0);
 }
 
 /// Makes every [`recorded`] frame open on this thread give no list: the caller used something
@@ -7220,3 +7225,4 @@ mod tests {
         assert_eq!(env.param_env, ParamEnv::empty());
     }
 }
+

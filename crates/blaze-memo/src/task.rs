@@ -15,7 +15,12 @@ use std::{
     sync::Once,
 };
 
-use crate::{Gid, Kind, KindId, Memo, Plant, Read, Reads, arena::Slot, record::Lists, trie::Head};
+use crate::{
+    Gid, Kind, KindId, Memo, Plant, Read, Reads,
+    arena::Slot,
+    record::{Lists, Node, Recorded},
+    trie::Head,
+};
 
 thread_local! {
     static INNERMOST: Cell<*const Run> = const { Cell::new(ptr::null()) };
@@ -218,7 +223,7 @@ pub(crate) struct Set<T> {
     compact_at: usize,
 }
 
-impl<T: Ord + Copy> Set<T> {
+impl<T: Ord + Clone> Set<T> {
     pub(crate) fn new() -> Set<T> {
         Set { rows: Vec::new_in(Global), compact_at: SET_COMPACT_FROM }
     }
@@ -233,7 +238,7 @@ impl<T: Ord + Copy> Set<T> {
     where
         T: 'a,
     {
-        self.rows.extend(rows.into_iter().copied());
+        self.rows.extend(rows.into_iter().cloned());
         self.settle();
     }
 
@@ -267,6 +272,18 @@ impl<T: Ord + Copy> Set<T> {
     }
 }
 
+/// [`Run::taken`].
+pub(crate) struct Given {
+    seen: blaze_hash::HashSet<*const Node, Global>,
+    held: Vec<Recorded, Global>,
+}
+
+impl Default for Given {
+    fn default() -> Given {
+        Given { seen: blaze_hash::HashSet::new_in(Global), held: Vec::new_in(Global) }
+    }
+}
+
 pub(crate) struct Run {
     outer: *const Run,
     depth: u32,
@@ -293,6 +310,13 @@ pub(crate) struct Run {
     /// The entries (not boundaries) this run asked, hit or run: one row each ([`pass_on`]);
     /// their own reads stay with them until a flat list is asked ([`crate::record`]).
     callees: RefCell<Set<*const Head>>,
+    /// A recorder's: the pieces of work recorded or replayed inside it, each named once
+    /// ([`give_recorded`]); their rows stay with them.
+    children: RefCell<Set<Recorded>>,
+    /// A query run's: the recorded pieces whose rows it took ([`give_recorded`]), so a piece
+    /// given again (a solved goal hit again) costs a lookup; each held, so no other piece is
+    /// made at its address while the run lives.
+    taken: RefCell<Given>,
     /// A run of an imaged query: it reads only its home and its home's declared closure.
     imaged: bool,
 }
@@ -376,6 +400,8 @@ impl Run {
             keeping: memo.reads() == Reads::Kept,
             reads: RefCell::new(Set::new()),
             callees: RefCell::new(Set::new()),
+            children: RefCell::new(Set::new()),
+            taken: RefCell::new(Given::default()),
             imaged,
         }
     }
@@ -413,6 +439,8 @@ impl Run {
             keeping,
             reads: RefCell::new(Set::new()),
             callees: RefCell::new(Set::new()),
+            children: RefCell::new(Set::new()),
+            taken: RefCell::new(Given::default()),
             // A recorder inside an imaged run reads for that run.
             imaged: outer_ref.is_some_and(|it| it.imaged),
         }
@@ -472,6 +500,11 @@ impl Run {
         });
         let callees = self.callees.borrow_mut().take();
         Taken { reads, callees }
+    }
+
+    /// A recorder's children ([`Run::children`]), sorted by address, each once.
+    pub(crate) fn take_children(&self) -> Vec<Recorded, Global> {
+        self.children.borrow_mut().take()
     }
 
     /// Whether the head's members moved this round, and starts the next.
@@ -728,6 +761,39 @@ pub(crate) fn replay_taken(taken: &Taken) {
         run.callees.borrow_mut().extend(&taken.callees);
         crate::counts::rows_replayed(taken.len());
     }
+}
+
+/// Gives `recorded` to the innermost run as read by it: a recorder (that keeps reads) names it
+/// as a child; a query's run takes its rows and entries, and those of every piece below it,
+/// the first time it is given each piece.
+pub(crate) fn give_recorded(recorded: &Recorded) {
+    let Some(run) = innermost() else { return };
+    if !run.keeping {
+        return;
+    }
+    if run.is_recorder() {
+        run.children.borrow_mut().push(recorded.clone());
+        return;
+    }
+    let mut taken = run.taken.borrow_mut();
+    let mut todo: Vec<&Recorded, Global> = Vec::new_in(Global);
+    todo.push(recorded);
+    let mut reads = run.reads.borrow_mut();
+    let mut callees = run.callees.borrow_mut();
+    let mut rows = 0;
+    while let Some(at) = todo.pop() {
+        if !taken.seen.insert(at.node()) {
+            continue;
+        }
+        taken.held.push(at.clone());
+        // SAFETY: `at` holds its node.
+        let node = unsafe { &*at.node() };
+        reads.extend(node.reads.iter());
+        callees.extend(node.callees.iter());
+        rows += node.reads.len() + node.callees.len();
+        todo.extend(node.children.iter());
+    }
+    crate::counts::rows_replayed(rows);
 }
 
 /// The arena the innermost run allocates in.
