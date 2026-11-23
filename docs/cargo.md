@@ -237,9 +237,15 @@ example, a test or a build script is an executable; a `cdylib` (a native Node ad
 extension, a plugin) or a proc macro is a shared library, at cargo's path
 (`target/debug/lib<name>.so`, `.dylib` on macOS), linked with the package's
 `cargo:rustc-link-arg` and `cargo:rustc-cdylib-link-arg`; a library (`lib`, `rlib`) is written
-with no object code, its functions kept in the store for the programs that link it. A crate
-type of `staticlib` or `dylib` fails the build, naming the target: blaze's linker writes
-neither yet ([#262](https://github.com/indexable-inc/blaze/issues/262)). So does what else
+with no object code, its functions kept in the store for the programs that link it. A
+`staticlib` the build is asked for (or one with no `rlib` beside it) is an archive at cargo's
+path (`lib<name>.a`): the program its `cdylib` would be, written as one relocatable object
+whose code refers to its own functions by local symbols and whose exported names are global
+and weak, with the members of the static libraries its crates bundle, for a C build (or a
+nested `cargo build` a build script runs, cubeb-sys' CMake) to link; Mach-O arm64 only
+(`crates/blaze-link/src/staticlib.rs`). A crate type of `dylib` fails the build, naming the
+target: blaze's linker does not write one yet
+([#262](https://github.com/indexable-inc/blaze/issues/262)). So does what else
 blaze's load does not build, saying what: an artifact dependency (`-Z bindeps`), a
 `metabuild`, a target spec file, a target blaze has no data of, and a rustc `-Z` flag in
 `RUSTFLAGS` that `crates/blaze-cargo/src/unstable.rs` refuses.
@@ -1780,7 +1786,8 @@ because LLVM compiles every function then
   with cargo's status; no rustc runs to say it again. What they do not find is built, and
   the borrow checker passes part of rustc's tests ([borrowck.md](borrowck.md)). Code rustc
   builds that blaze takes for an error fails the build too; that is a blaze bug to report.
-- What blaze can't build stops the build with an error naming it: a staticlib or dylib, an
+- What blaze can't build stops the build with an error naming it: a dylib, a staticlib for
+  another target than Mach-O arm64, an
   artifact dependency, a function blaze can't compile ([What a build does](#what-a-build-does)).
 - Which platforms v2 builds and links for, and how far each has been run, is
   [platforms.md](platforms.md).

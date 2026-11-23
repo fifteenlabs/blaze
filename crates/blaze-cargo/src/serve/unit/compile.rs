@@ -1057,11 +1057,12 @@ fn with_record_inputs<T>(
     let lint_profile = lint_profile(job, unit)?.map(|it| it.profile.id);
     // The profiles the images it links are laid out by: their heat is the input
     // (docs/v2/plan/design/code-layout.md).
-    let links = matches!(
-        codegen::makes(u, codegen::asked(job, unit)),
-        Ok(Makes::Executable | Makes::Shared { proc_macro: false })
-    );
-    let layout = match links && !checks_only(job.input.kind, u) {
+    let makes = codegen::makes(u, codegen::asked(job, unit));
+    let links =
+        matches!(makes, Ok(Makes::Executable | Makes::Shared { proc_macro: false } | Makes::Static));
+    // A staticlib's code is laid out by the link that takes it, never by a profile of its own.
+    let laid_out = links && !matches!(makes, Ok(Makes::Static));
+    let layout = match laid_out && !checks_only(job.input.kind, u) {
         true => super::layout::key(job, job.plan(unit)?)
             .map_err(|what| ApiError::new(what, Some(u.target.name.clone())))?,
         false => None,
@@ -4303,7 +4304,7 @@ fn linked_rustflag_libs(job: &Job, unit: usize) -> Result<Vec<(String, String)>,
     let u = job.unit(unit)?;
     if !matches!(
         codegen::makes(u, codegen::asked(job, unit)),
-        Ok(Makes::Executable | Makes::Shared { .. })
+        Ok(Makes::Executable | Makes::Shared { .. } | Makes::Static)
     ) {
         // alloc: none, empty
         return Ok(Vec::new());
@@ -4645,7 +4646,9 @@ fn assemble(
                         // What the link settled the store is given: the patch the image took
                         // the link as, where the store derives the file from the one before
                         // it, else the whole file (`codegen::LinkMade::written`).
-                        files.push((path.to_owned(), linked.written, true));
+                        // A staticlib's archive is no program to run.
+                        let executable = *makes != Makes::Static;
+                        files.push((path.to_owned(), linked.written, executable));
                         if let Some(made) = linked.made {
                             // alloc: once per image linked, shared by the paths it is placed at
                             made_files.push((path.to_owned(), Arc::new(made)));

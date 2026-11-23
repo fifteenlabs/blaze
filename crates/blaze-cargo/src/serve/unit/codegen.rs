@@ -50,6 +50,10 @@ pub(crate) enum Makes {
     Executable,
     /// A `cdylib` or a proc macro, under its file's name.
     Shared { proc_macro: bool },
+    /// A `staticlib`: the program a `cdylib` of the library would be, its code an object in an
+    /// archive with the static libraries its crates bundle ([`blaze_link::staticlib`]), for
+    /// another linker to take.
+    Static,
 }
 
 /// Whether the build is asked for `unit` itself (a root of its unit graph: a plain `build` or
@@ -76,7 +80,6 @@ pub(crate) fn makes(unit: &Unit, asked: bool) -> Result<Makes, String> {
         return Ok(Makes::Shared { proc_macro: false });
     }
     if has("staticlib") || has("dylib") {
-        let kind = if has("staticlib") { "staticlib" } else { "dylib" };
         // cargo writes every crate type a library lists, a dependency's too, but a dependency's
         // `staticlib` or `dylib` is a file no step of the build reads: what depends on the
         // library links its `rlib`, and an archive or dylib in `deps/` is no output a program
@@ -84,17 +87,23 @@ pub(crate) fn makes(unit: &Unit, asked: bool) -> Result<Makes, String> {
         // build only depends on, which is also an `rlib` (`lib`), is built as that rlib and
         // nothing else; the programs that link it behave as under cargo (tree-sitter-highlight's
         // `crate-type = ["lib", "staticlib"]`). Where the build is asked for the library itself,
-        // or it has no rlib to link, the file is what is asked for, and this linker does not
-        // write it: an error naming it, never a build that quietly leaves it out.
+        // or it has no rlib to link, the file is what is asked for: a `staticlib` is made (a
+        // C build's nested `cargo build` of the Rust library it links, cubeb-sys' of
+        // cubeb-coreaudio-rs), and a `dylib`, which this linker does not write, is an error
+        // naming it, never a build that quietly leaves it out.
         let rlib = has("lib") || has("rlib");
         if asked || !rlib {
+            if has("staticlib") {
+                return Ok(Makes::Static);
+            }
             let why = match asked {
                 true => "the build is asked for this library",
                 false => "it has no `lib` or `rlib` its dependents could link instead",
             };
             return Err(format!(
-                "`{}` asks for a `{kind}`, which blaze's linker does not write ({why}): crate \
-                 types `lib`, `rlib`, `cdylib`, `proc-macro` and `bin` are what it builds",
+                "`{}` asks for a `dylib`, which blaze's linker does not write ({why}): crate \
+                 types `lib`, `rlib`, `staticlib`, `cdylib`, `proc-macro` and `bin` are what it \
+                 builds",
                 target.name
             ));
         }
@@ -131,7 +140,8 @@ fn root_kind(unit: &Unit, makes: &Makes, wasm: bool) -> Result<RootKind, String>
                 unit.target.name
             ));
         }
-        Makes::Shared { proc_macro: false } => RootKind::Shared,
+        // A staticlib's roots are a cdylib's: what code outside it can reach.
+        Makes::Shared { proc_macro: false } | Makes::Static => RootKind::Shared,
         Makes::Library => RootKind::Library,
     })
 }
@@ -1155,7 +1165,7 @@ pub(crate) fn generate<'db>(
     // (`MirOptions::heap_to_stack`): known of a unit that links a program, never of a library
     // whose program is linked later, which may bring its own `#[global_allocator]`.
     let heap_to_stack = match makes {
-        Makes::Executable | Makes::Shared { .. } => {
+        Makes::Executable | Makes::Shared { .. } | Makes::Static => {
             hir_ty_codegen::v2::allocations_unobserved(reader.db(), krate)
                 // alloc: an error
                 .map_err(|it| format!("unit {unit} (`{}` of {}): {it}", u.target.name, u.pkg_id))?
@@ -2158,6 +2168,9 @@ fn link_at(
     if generated.policy.mode == BuildMode::Launched {
         return launched(job, unit, path, generated).map_err(LinkCause::Given);
     }
+    if *makes == Makes::Static {
+        return archived(job, unit, krate, path, generated);
+    }
     let debug = match generated.policy.profile.debuginfo {
         DebugInfo::None => blaze_link::Debug::None,
         _ => blaze_link::Debug::Lines,
@@ -2454,6 +2467,110 @@ fn link_at(
         tiers,
         restart,
         whole: whole.map(|it| it.1),
+    })
+}
+
+/// A `staticlib`'s link ([`blaze_link::staticlib`]): the program's code one relocatable
+/// object, archived with the members of each static library its crates bundle (a `static`
+/// library not marked `-bundle`, found where its crate's compile finds it, as rustc bundles
+/// it) and their `global_asm!` objects. What they link shared (a `dylib`, a framework) is
+/// for the link that takes the archive to name, as with rustc's. No image is kept: the file
+/// is written whole at every link.
+fn archived(
+    job: &Job,
+    unit: usize,
+    krate: base_db::Crate,
+    path: &str,
+    generated: &Generated<'_>,
+) -> Result<LinkMade, LinkCause> {
+    let u = job.unit(unit).map_err(|it| it.what)?;
+    let built = generated.built;
+    let _span = tracing::info_span!(target: "blaze", "link staticlib", unit = %path).entered();
+    let name = path.rsplit('/').next().unwrap_or(path).to_owned();
+    let runs = match u.platform {
+        None => blaze_link::target::RunsOn::Here,
+        Some(_) => blaze_link::target::RunsOn::Elsewhere,
+    };
+    let output = blaze_link::target::output(
+        triple(job, u),
+        Some((name, Vec::new())),
+        blaze_link::Debug::None,
+        false,
+        runs,
+    )
+    .map_err(|error| LinkCause::Linker { step: LinkStep::Output, error })?;
+    let Natives { crates, search, assembled, .. } =
+        natives(job, unit, krate, generated.db, &generated.frontend, triple(job, u))?;
+    // Each bundled library's file, read off the machine: the record holds its contents' hash,
+    // through the job's table of the files it looked at, as an image's natives are.
+    let mut files = blaze_usercode::inputs::Disk::new(Vec::new(), &job.input.looks);
+    let mut read: Vec<Read> = Vec::new();
+    let mut bundled: Vec<(String, Vec<u8>)> = Vec::new();
+    for natives in &crates {
+        for lib in &natives.libs {
+            let NativeLibKind::Static { bundle: true, .. } = lib.kind else { continue };
+            let file = match (lib.verbatim, output.format) {
+                (true, _) => lib.name.clone(),
+                (false, blaze_link::Format::Pe) => format!("{}.lib", lib.name),
+                (false, _) => format!("lib{}.a", lib.name),
+            };
+            let Some(found) = natives
+                .search
+                .iter()
+                .chain(&search)
+                .map(|dir| dir.join(&file))
+                .find(|it| it.is_file())
+            else {
+                return Err(LinkCause::Given(format!(
+                    "the static library `{}` the staticlib bundles, `{file}`, is in none of the \
+                     directories its crate's compile looks in: {:?}",
+                    lib.name,
+                    natives.search.iter().chain(&search).collect::<Vec<_>>()
+                )));
+            };
+            let hash = blaze_usercode::trace::Inputs::file(&mut files, &found)
+                .map_err(LinkCause::Native)?
+                .ok_or_else(|| LinkCause::NativeGone(found.clone()))?;
+            let bytes = std::fs::read(&found).map_err(|error| {
+                LinkCause::Native(blaze_usercode::inputs::Unreadable {
+                    path: found.clone(),
+                    error: error.to_string(),
+                })
+            })?;
+            let path = found.to_string_lossy().into_owned();
+            read.push((path.clone(), ContentId(hash)));
+            bundled.push((path, bytes));
+        }
+    }
+    let spans = generated.spans()?;
+    let program = blaze_link::staticlib::Program {
+        functions: &built.functions,
+        statics: &built.statics,
+        symbols: &built.symbols,
+        static_symbols: &built.static_symbols,
+        debug_names: &built.debug_names,
+        spans,
+    };
+    let object = blaze_link::staticlib::object(&output, &program)
+        .map_err(|what| LinkCause::Given(format!("{path}: {what}")))?;
+    let object_name = format!("{}.o", u.target.name);
+    let mut members: Vec<(&str, &[u8])> = vec![(object_name.as_str(), &object[..])];
+    members.extend(assembled.iter().map(|it| (it.name.as_str(), &it.bytes[..])));
+    members.extend(bundled.iter().map(|(name, bytes)| (name.as_str(), &bytes[..])));
+    let bytes = blaze_link::staticlib::archive(output.format, &members)
+        .map_err(|what| LinkCause::Given(format!("{path}: {what}")))?;
+    let tiers = tiers(job, unit, built, generated.policy.toolchain.arch).map_err(LinkCause::Given)?;
+    let file = blaze_cas::Sparse { len: bytes.len() as u64, runs: vec![(0, bytes.clone())] };
+    Ok(LinkMade {
+        written: Written::Bytes(bytes),
+        made: Some(Made::Whole(file)),
+        side: Vec::new(),
+        read,
+        table: None,
+        how: Linking::Full(Full::NotIncremental),
+        tiers,
+        restart: None,
+        whole: None,
     })
 }
 

@@ -1680,6 +1680,7 @@ dependencies = [
 name = "blaze-link"
 version = "0.0.0"
 dependencies = [
+ "ar_archive_writer",
  "blaze-alloc-count",
  "blaze-bytes",
  "blaze-codegen",

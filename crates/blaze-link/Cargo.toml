@@ -18,6 +18,7 @@ doctest = false
 fuzz = []
 
 [dependencies]
+ar_archive_writer.workspace = true
 blaze-bytes.workspace = true
 blaze-codegen.workspace = true
 blaze-core.workspace = true
