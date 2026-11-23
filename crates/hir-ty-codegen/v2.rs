@@ -79,7 +79,7 @@ pub use lowered::{Lowering, lowered};
 #[cfg(feature = "llvm")]
 pub use release::{give_profile, profile_id};
 pub use roots::{RootKind, RootTest, Roots, harness::MODULE as HARNESS_MODULE, kept_record};
-pub use toolchain::{CodegenCode, Runs, code, select, set_code, toolchain, toolchain_for};
+pub use toolchain::{CodegenCode, Runs, code, has_llvm, select, set_code, toolchain, toolchain_for};
 
 /// What the items lane says of the front end's items by content (docs/v2/plan/design/item-hash.md): the
 /// keys the code generator puts in place of the database's dense ids, which differ from one

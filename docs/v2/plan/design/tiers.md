@@ -16,8 +16,13 @@ A request waits for one of two things (scheduler.md, "The model", rule 8).
 profile at `opt-level` 2, 3, `s` or `z` are `max`; every other (`dev`, `test`) is `edit`; a
 profile that asks for `codegen-backend = "stencil"` is `edit`. `--goal edit|max` on `build`,
 `run`, `test` and `check` overrides it (`Targets::goal`; agents: `goal` in blaze-client's
-options). Build-time code (build scripts, proc macros) keeps its own profile's goal: it is not
-the program.
+options). Build-time code (build scripts, proc macros, what they depend on) is not the program,
+so no `--goal` reaches it. Native build-time code is `max` wherever blaze has LLVM
+(`Goal::of_build_time`): the build waits for it to run, no edit reaches it, and its record is
+made once, so its tier 0 run was paid in every cold build (fifteen's `waproto` build script ran
+880 s as stencils, under 10 s at `-O3`). A profile at `codegen-backend = "stencil"` and a blaze
+without LLVM keep the profile's goal, and a proc macro's wasm module keeps its profile's goal
+(Cranelift's optimizer compiles it whatever the goal).
 
 **What the goal changes.** Only the level the profile's own code is compiled at
 (`serve/unit/codegen.rs` `policy`): `OptLevel::tier_zero` under `edit`, `OptLevel::optimized`

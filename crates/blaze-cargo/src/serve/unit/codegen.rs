@@ -248,8 +248,10 @@ pub(crate) fn origin(job: &Job, at: usize, unit: &Unit) -> Result<Origin, String
 /// The build goal unit `unit`'s code is compiled for (docs/v2/plan/design/tiers.md): the
 /// request's `--goal` when it gave one, else its profile's own
 /// ([`Goal::of_profile`]: `dev` edits, `release` is `max`). Build-time code (a build script, a
-/// proc macro, what they depend on) runs once during the build and is no part of the program
-/// the request waits for: its goal is its own profile's whatever the request says.
+/// proc macro, what they depend on) is no part of the program the request waits for, so the
+/// request's goal is not its own: native build-time code's is [`Goal::of_build_time`] (`max`
+/// wherever this blaze has LLVM, as the build waits for it to run and no edit reaches it), a
+/// wasm macro's its profile's.
 ///
 /// `--goal max` of a profile that asks for `codegen-backend = "stencil"` is refused, naming
 /// both: that profile's every function is tier 0 code, and `max` is never answered with it.
@@ -258,6 +260,10 @@ pub(crate) fn goal(job: &Job, unit: usize) -> Result<Goal, String> {
     let profile = &u.profile;
     let backend = profile.codegen_backend.as_deref();
     let asked = match build_time(job, unit).0 {
+        true if !u.macro_wasm => {
+            let llvm = hir_ty_codegen::v2::has_llvm();
+            return Ok(Goal::of_build_time(&profile.name, &profile.opt_level, backend, llvm));
+        }
         true => None,
         false => job.input.goal,
     };

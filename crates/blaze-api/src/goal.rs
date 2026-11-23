@@ -57,6 +57,30 @@ impl Goal {
             false => Goal::Edit,
         }
     }
+
+    /// The goal of native build-time code (a build script and what it depends on, compiled
+    /// for the machine the build runs on): `max` wherever this blaze has LLVM, whatever its
+    /// profile's level. Its code is run by the build and never by the program: the build
+    /// waits for it to run, no edit reaches it, and its record is made once for every later
+    /// build, so a slow tier 0 run is paid in every cold build where LLVM's compile of it is
+    /// paid once (fifteen's `waproto` script, `syn` and `prettyplease` over a 12 MB file, ran
+    /// 880 s as stencils and under 10 s at `-O3`; its `-p waproto` build took 1,103 s, then
+    /// 282 s). A profile that asks for `codegen-backend = "stencil"` is `edit`, as
+    /// [`Goal::of_profile`] says, and so is every profile of a blaze without LLVM, whose only
+    /// native code is stencils: the goal is a function of this blaze, never of a failure. A
+    /// proc macro's wasm module is not native code and keeps [`Goal::of_profile`]: Cranelift's
+    /// optimizer compiles it whatever its goal.
+    pub fn of_build_time(
+        name: &str,
+        opt_level: &str,
+        codegen_backend: Option<&str>,
+        llvm: bool,
+    ) -> Goal {
+        match (codegen_backend == Some("stencil"), llvm) {
+            (false, true) => Goal::Max,
+            _ => Goal::of_profile(name, opt_level, codegen_backend),
+        }
+    }
 }
 
 impl fmt::Display for Goal {
@@ -170,6 +194,25 @@ mod tests {
             Goal::Edit,
             "a profile that asks for stencils asks for tier 0"
         );
+    }
+
+    #[test]
+    fn native_build_time_code_is_optimized_wherever_blaze_has_llvm() {
+        for (name, level) in [("dev", "0"), ("test", "0"), ("dev", "1"), ("release", "0"), ("release", "3")] {
+            assert_eq!(Goal::of_build_time(name, level, None, true), Goal::Max, "{name} at {level}");
+            assert_eq!(Goal::of_build_time(name, level, Some("llvm"), true), Goal::Max, "{name} at {level}");
+            assert_eq!(
+                Goal::of_build_time(name, level, None, false),
+                Goal::of_profile(name, level, None),
+                "without LLVM the profile's goal: {name} at {level}"
+            );
+        }
+        assert_eq!(
+            Goal::of_build_time("dev", "0", Some("stencil"), true),
+            Goal::Edit,
+            "a profile that asks for stencils asks for tier 0, build-time code's too"
+        );
+        assert_eq!(Goal::of_build_time("release", "3", Some("stencil"), true), Goal::Edit);
     }
 
     #[test]
