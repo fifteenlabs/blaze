@@ -119,9 +119,16 @@ pub fn cargo_home() -> Option<PathBuf> {
 /// cargo's lock on its package cache (`$CARGO_HOME/.package-cache`, the lock of
 /// `CacheLockMode::DownloadExclusive`), held while the index cache, `.crate` files and
 /// unpacked sources are written, so that cargo and blaze do not write them at once.
+///
+/// A `$CARGO_HOME` this process may not write (a build script's `cargo metadata` in blaze's
+/// sandbox, which reads `~/.cargo` and writes nothing of it) holds no lock: nothing of the cache
+/// is written by it either, and a fetch that must write fails on its own write, naming it.
+/// Locked there, a build script of fifteen (build-info-build's `cargo metadata`) failed with
+/// "failed to open `~/.cargo/.package-cache`: Operation not permitted" though every package it
+/// named was unpacked (bcold71).
 pub struct PackageCacheLock {
     // Let go of as this drops, even while a child spawned meanwhile still has the file open.
-    _file: stdx::file_lock::Locked,
+    _file: Option<stdx::file_lock::Locked>,
 }
 
 impl PackageCacheLock {
@@ -130,13 +137,16 @@ impl PackageCacheLock {
         std::fs::create_dir_all(cargo_home)
             .with_context(|| format!("failed to create `{}`", cargo_home.display()))?;
         let path = cargo_home.join(".package-cache");
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .with_context(|| format!("failed to open `{}`", path.display()))?;
+        let opened = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path);
+        let file = match opened {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                return Ok(PackageCacheLock { _file: None });
+            }
+            Err(error) => {
+                return Err(anyhow::Error::new(error).context(format!("failed to open `{}`", path.display())));
+            }
+        };
         let locked = stdx::file_lock::Locked::try_lock(file)
             .with_context(|| format!("failed to lock `{}`", path.display()))?;
         let file = match locked {
@@ -147,7 +157,7 @@ impl PackageCacheLock {
                     .with_context(|| format!("failed to lock `{}`", path.display()))?
             }
         };
-        Ok(PackageCacheLock { _file: file })
+        Ok(PackageCacheLock { _file: Some(file) })
     }
 }
 
@@ -167,5 +177,29 @@ pub(crate) fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
             _ = std::fs::remove_file(&temporary);
             Err(e)
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod lock_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    /// A cargo home this process may not write holds no lock and is no error; a writable one
+    /// is locked, and its lock file made.
+    #[test]
+    fn a_cargo_home_this_process_may_not_write_is_read_unlocked() {
+        let held = blaze_core::temp::TempDir::for_test("blaze-registry-lock-");
+        let home = held.path().join("cargo");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let lock = PackageCacheLock::acquire(&home).expect("a read-only home is read unlocked");
+        assert!(lock._file.is_none());
+        assert!(!home.join(".package-cache").exists());
+        drop(lock);
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let lock = PackageCacheLock::acquire(&home).expect("a writable home is locked");
+        assert!(lock._file.is_some());
+        assert!(home.join(".package-cache").exists());
     }
 }
