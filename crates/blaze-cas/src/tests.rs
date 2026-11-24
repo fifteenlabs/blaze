@@ -286,6 +286,40 @@ fn tickets_wait_on_each_segment_where_one_max_of_them_would_not() {
     assert!(tickets.is_empty());
 }
 
+/// `undrained` counts what writers published and no commit took, across chunks and segments,
+/// and a flush's commits take all of it: what the daemon's loop reads to commit a build's puts
+/// as they grow rather than at the build's end.
+#[test]
+fn undrained_counts_what_no_commit_took_and_a_flush_takes_it() {
+    let mut sim = Sim::new(37, quiet());
+    let mut store = open(&mut sim, "store");
+    assert_eq!(store.undrained(), 0);
+    let mut writer = store.writer();
+    let guard = enter();
+    // Values across several of the writer's chunks (8 KiB under test), and the store's own.
+    let mut puts = 0;
+    for n in 0..64 {
+        writer.put(&guard, key(n), Kind::Query, &noise(1000, n)).unwrap();
+        puts += 1000;
+    }
+    drop(guard);
+    store.put(key(100), Kind::Query, &noise(3000, 100)).unwrap();
+    puts += 3000;
+    let undrained = store.undrained();
+    assert!(undrained >= puts, "{undrained} bytes undrained, {puts} put");
+    assert!(undrained < puts + 68 * 256, "{undrained} bytes undrained: frames and headers only beside {puts}");
+    flush(&mut sim, &mut store);
+    assert_eq!(store.undrained(), 0, "the flush's commits drained every segment");
+    let guard = enter();
+    writer.put(&guard, key(200), Kind::Query, &noise(500, 200)).unwrap();
+    drop(guard);
+    let more = store.undrained();
+    assert!((500..500 + 256).contains(&more), "{more}: only the put since the commit");
+    for n in 0..64 {
+        assert!(store.get(&key(n)).unwrap().is_some());
+    }
+}
+
 #[test]
 fn a_second_put_keeps_the_first_and_other_bytes_are_a_mismatch() {
     let mut sim = Sim::new(2, quiet());
@@ -4937,6 +4971,25 @@ fn a_module_of_machine_code_is_a_file_of_its_own_that_its_pin_names() {
     let store = open(&mut sim, "store");
     let reopened = store.pinned(&key(1)).unwrap().unwrap();
     assert_eq!((reopened.file(), &*reopened), (Some(&file), code.as_slice()));
+}
+
+/// A caller off the loop that waits on a handle's put asks for a commit, which the loop takes
+/// once: its put counts as undrained until the flush the ask leads to, then is durable.
+#[test]
+fn a_handles_commit_ask_is_taken_once_and_its_flush_makes_the_put_durable() {
+    let mut sim = Sim::new(39, quiet());
+    let mut store = open(&mut sim, "store");
+    let handle = Handle::new(&mut store, std::path::PathBuf::from("/state"));
+    assert!(!handle.take_commit_ask(), "nothing asked");
+    let ticket = handle.put(key(1), Kind::Query, &noise(2000, 39)).unwrap();
+    assert!(store.undrained() >= 2000);
+    handle.ask_commit();
+    handle.ask_commit();
+    assert!(handle.take_commit_ask(), "asked");
+    assert!(!handle.take_commit_ask(), "taken once, however often asked");
+    flush(&mut sim, &mut store);
+    assert!(handle.durable(ticket));
+    assert_eq!(store.undrained(), 0);
 }
 
 /// A handle reads beside the store and puts through a writer of its own: what it puts is read

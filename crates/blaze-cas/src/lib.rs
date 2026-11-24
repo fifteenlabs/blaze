@@ -2833,6 +2833,28 @@ impl Store {
         tickets
     }
 
+    /// The bytes every writer has published into its segment and no commit has drained yet:
+    /// what the next commits copy into packs, and segment memory (tagged `Tag::Store`) that
+    /// stays committed until they have. A walk of each segment's chunks from its drain on.
+    pub fn undrained(&self) -> u64 {
+        let mut bytes = 0;
+        for drain in &self.drains {
+            let mut at = Some(drain.chunk);
+            let mut from = drain.at;
+            while let Some(chunk) = at {
+                // SAFETY: the store frees a segment's chunks only behind its drain
+                // (`finish_batches`), and this walks from the drain on, on the store's thread.
+                let chunk = unsafe { chunk.get() };
+                // Loaded before what it published: once there is a next, that is final.
+                let next = chunk.next();
+                bytes += chunk.published().0.saturating_sub(from);
+                from = 0;
+                at = next;
+            }
+        }
+        bytes
+    }
+
     /// Whether a commit is in flight: a [`Store::flush`] now is taken at its end.
     pub fn committing(&self) -> bool {
         self.commit.is_some()
