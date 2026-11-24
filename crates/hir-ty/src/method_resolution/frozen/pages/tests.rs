@@ -239,6 +239,12 @@ fn answers(db: &Db, krate: Crate, narrow: bool) -> Vec<Vec<u8>> {
             let key = |enc: &mut Enc<'_>| enc.def(ModuleDefId::TraitId(trait_));
             out.push(print_impls(db, krate, "blanket", key, &blanket));
             let of_trait = TraitImpls::for_crate_and_trait(db, krate, trait_);
+            // Whether the crate holds an impl of the trait: its trait's slot alone, read whole.
+            let holds = match narrow {
+                true => frozen::holds(db, krate, trait_),
+                false => of_trait.holds(trait_),
+            };
+            out.push(vec![u8::from(holds)]);
             for (self_ty, (impls, derives)) in table.rows_at(t) {
                 // Every trait impl for the row's type: from the type's entry and its rows, or
                 // from the whole table, as `hir`'s `Impl::all_for_type` asks.

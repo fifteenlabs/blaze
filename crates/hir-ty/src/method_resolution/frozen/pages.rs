@@ -608,7 +608,11 @@ fn trait_rest(dec: &mut Dec<'_>, mut each: impl FnMut(ImplId)) -> R<RowsOf> {
 pub(in crate::method_resolution) fn holds(db: &Db, krate: Crate, trait_: TraitId) -> bool {
     let pages = Pages::of(db, krate);
     let found = pages.find(pages.head.header.traits, trait_hash(db, trait_), |dec| {
-        Ok((trait_of(dec)? == trait_).then_some(()))
+        if trait_of(dec)? != trait_ {
+            return Ok(None);
+        }
+        // The entry read whole, as every reader of one reads it.
+        trait_rest(dec, |_| ()).map(|_| Some(()))
     });
     match found {
         Ok(found) => found.is_some(),
