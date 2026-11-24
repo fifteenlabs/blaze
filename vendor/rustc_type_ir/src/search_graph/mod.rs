@@ -29,7 +29,7 @@ use tracing::{debug, instrument, trace};
 mod stack;
 use stack::{Stack, StackDepth, StackEntry};
 mod global_cache;
-use global_cache::CacheData;
+use global_cache::{CacheData, CachedIter, CachedNested};
 pub use global_cache::{GlobalCache, Sharing};
 
 /// The search graph does not simply use `Interner` directly
@@ -564,7 +564,7 @@ impl<X: Cx> NestedGoals<X> {
     /// If the path from this goal to the nested goal is inductive, the paths from this goal
     /// to all nested goals of that nested goal are also inductive. Otherwise the paths are
     /// the same as for the child.
-    fn extend_from_child(&mut self, step_kind: PathKind, nested_goals: &NestedGoals<X>) {
+    fn extend_from_child(&mut self, step_kind: PathKind, nested_goals: NestedOf<'_, X>) {
         if nested_goals.is_empty() {
             return;
         }
@@ -572,17 +572,21 @@ impl<X: Cx> NestedGoals<X> {
         // Each nested goal is updated independently, so traversal order cannot
         // affect the result.
         #[expect(rustc::potential_query_instability)]
-        if self.is_empty() {
-            // Manually avoid HashMap lookups for every input if there aren't
-            // any preexisting entries.
-            self.nested_goals.clone_from(&nested_goals.nested_goals);
-            for paths_to_nested in self.nested_goals.values_mut() {
-                *paths_to_nested = paths_to_nested.extend_with(step_kind);
+        match nested_goals {
+            NestedOf::Evaluated(nested_goals) if self.is_empty() => {
+                // Manually avoid HashMap lookups for every input if there aren't
+                // any preexisting entries.
+                self.nested_goals.clone_from(&nested_goals.nested_goals);
+                for paths_to_nested in self.nested_goals.values_mut() {
+                    *paths_to_nested = paths_to_nested.extend_with(step_kind);
+                }
             }
-        } else {
-            for (input, paths_to_nested) in nested_goals.iter() {
-                let paths_to_nested = paths_to_nested.extend_with(step_kind);
-                self.insert(input, paths_to_nested);
+            _ => {
+                self.nested_goals.reserve(nested_goals.len());
+                for (input, paths_to_nested) in nested_goals.iter() {
+                    let paths_to_nested = paths_to_nested.extend_with(step_kind);
+                    self.insert(input, paths_to_nested);
+                }
             }
         }
     }
@@ -594,11 +598,67 @@ impl<X: Cx> NestedGoals<X> {
     fn iter(&self) -> impl Iterator<Item = (X::Input, PathsToNested)> + '_ {
         self.nested_goals.iter().map(|(i, p)| (*i, *p))
     }
+}
 
-    fn contains(&self, input: X::Input) -> bool {
-        self.nested_goals.contains_key(&input)
+/// A goal's nested goals as its parent takes them: those of a goal just evaluated, or those
+/// a global cache row keeps ([`CachedNested`]).
+#[derive_where(Clone, Copy; X: Cx)]
+enum NestedOf<'a, X: Cx> {
+    Evaluated(&'a NestedGoals<X>),
+    Cached(CachedNested<'a, X>),
+}
+
+impl<'a, X: Cx> NestedOf<'a, X> {
+    fn is_empty(self) -> bool {
+        match self {
+            NestedOf::Evaluated(it) => it.is_empty(),
+            NestedOf::Cached(it) => it.is_empty(),
+        }
+    }
+
+    fn len(self) -> usize {
+        match self {
+            NestedOf::Evaluated(it) => it.nested_goals.len(),
+            NestedOf::Cached(it) => it.iter().len(),
+        }
+    }
+
+    /// Each goal with its paths, in no order a caller may rely on.
+    #[cfg_attr(feature = "nightly", rustc_lint_query_instability)]
+    #[allow(rustc::potential_query_instability)]
+    fn iter(self) -> NestedIter<'a, X> {
+        match self {
+            NestedOf::Evaluated(it) => NestedIter::Evaluated(it.nested_goals.iter()),
+            NestedOf::Cached(it) => NestedIter::Cached(it.iter()),
+        }
     }
 }
+
+/// [`NestedOf::iter`].
+enum NestedIter<'a, X: Cx> {
+    Evaluated(std::collections::hash_map::Iter<'a, X::Input, PathsToNested>),
+    Cached(CachedIter<'a, X>),
+}
+
+impl<X: Cx> Iterator for NestedIter<'_, X> {
+    type Item = (X::Input, PathsToNested);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            NestedIter::Evaluated(it) => it.next().map(|(input, paths)| (*input, *paths)),
+            NestedIter::Cached(it) => it.next(),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            NestedIter::Evaluated(it) => it.size_hint(),
+            NestedIter::Cached(it) => it.size_hint(),
+        }
+    }
+}
+
+impl<X: Cx> ExactSizeIterator for NestedIter<'_, X> {}
 
 /// A provisional result of an already computed goals which depends on other
 /// goals still on the stack.
@@ -717,7 +777,7 @@ impl<X: Cx, S> SearchGraphStorage<X, S> {
 /// don't need to track the nested goals used while computing a provisional
 /// cache entry.
 enum UpdateParentGoalCtxt<'a, X: Cx> {
-    Ordinary { nested_goals: &'a NestedGoals<X> },
+    Ordinary { nested_goals: NestedOf<'a, X> },
     CycleOnStack { head: X::Input },
     ProvisionalCacheHit,
 }
@@ -920,7 +980,7 @@ impl<D: Delegate<Cx = X>, X: Cx> SearchGraph<D> {
             PathKind::Inductive,
             iter::empty(),
             false,
-            UpdateParentGoalCtxt::Ordinary { nested_goals: &NestedGoals::default() },
+            UpdateParentGoalCtxt::Ordinary { nested_goals: NestedOf::Evaluated(&NestedGoals::default()) },
             AvailableDepth(available_depth) - RequiredDepth(required_depth),
         );
     }
@@ -1021,7 +1081,9 @@ impl<D: Delegate<Cx = X>, X: Cx> SearchGraph<D> {
             step_kind_from_parent,
             evaluation_result.heads.iter(),
             evaluation_result.encountered_overflow,
-            UpdateParentGoalCtxt::Ordinary { nested_goals: &evaluation_result.nested_goals },
+            UpdateParentGoalCtxt::Ordinary {
+                nested_goals: NestedOf::Evaluated(&evaluation_result.nested_goals),
+            },
             available_depth - evaluation_result.required_depth,
         );
         let result = evaluation_result.result;
@@ -1333,7 +1395,7 @@ impl<D: Delegate<Cx = X>, X: Cx> SearchGraph<D, X> {
     fn candidate_is_applicable(
         &self,
         step_kind_from_parent: PathKind,
-        nested_goals: &NestedGoals<X>,
+        nested_goals: CachedNested<'_, X>,
     ) -> bool {
         // If the global cache entry didn't depend on any nested goals, it always
         // applies.
@@ -1442,7 +1504,7 @@ impl<D: Delegate<Cx = X>, X: Cx> SearchGraph<D, X> {
                     step_kind_from_parent,
                     heads,
                     encountered_overflow,
-                    UpdateParentGoalCtxt::Ordinary { nested_goals },
+                    UpdateParentGoalCtxt::Ordinary { nested_goals: NestedOf::Cached(nested_goals) },
                     available_depth - required_depth,
                 );
 
@@ -1851,5 +1913,62 @@ mod tests {
             assert_eq!(solve(&mut graph, 4), 0);
         });
         assert!(graph.is_empty());
+    }
+
+    /// A cache row keeps its nested goals as the evaluation had them: every goal with its
+    /// paths, found by value, and nothing else, in 5 bytes a goal (a `u32` input) where the
+    /// evaluation's map took about 18 (`global_cache::NestedRow`).
+    #[test]
+    fn a_cache_row_keeps_its_nested_goals_as_the_evaluation_had_them() {
+        let paths = [
+            PathsToNested::EMPTY,
+            PathsToNested::INDUCTIVE,
+            PathsToNested::COINDUCTIVE | PathsToNested::EMPTY,
+            PathsToNested::UNKNOWN | PathsToNested::FORCED_AMBIGUITY,
+        ];
+        let cache = GlobalCache::<TestCx>::new(Sharing::Many);
+        // Rows of 0 to 2,000 nested goals over overlapping goals: goal `row` nests goals
+        // `row * 7 + k * 13`.
+        let rows: Vec<(u32, NestedGoals<TestCx>)> = (0..64u32)
+            .map(|row| {
+                let mut nested = NestedGoals::default();
+                for k in 0..(row * row / 2) {
+                    nested.insert(row * 7 + k * 13, paths[(row + k) as usize % paths.len()]);
+                }
+                (100_000 + row, nested)
+            })
+            .collect();
+        for (goal, nested) in &rows {
+            let result = EvaluationResult {
+                encountered_overflow: false,
+                required_depth: RequiredDepth(1),
+                heads: CycleHeads::default(),
+                nested_goals: nested.clone(),
+                result: goal + 1,
+            };
+            cache.insert(TestCx, *goal, result, ());
+        }
+        for (goal, nested) in &rows {
+            let mut seen = None;
+            let data = cache
+                .get(TestCx, *goal, AvailableDepth(16), |cached| {
+                    seen = Some(cached.iter().collect::<Vec<_>>());
+                    for (input, _) in nested.iter() {
+                        assert!(cached.contains(input), "row {goal} lost {input}");
+                    }
+                    for absent in [goal * 7 + 1, 99_999, 200_000] {
+                        assert_eq!(cached.contains(absent), nested.nested_goals.contains_key(&absent));
+                    }
+                    true
+                })
+                .expect("a row inserted is found");
+            assert_eq!(data.result, goal + 1);
+            let mut seen = seen.expect("the candidate check ran");
+            let mut had: Vec<(u32, PathsToNested)> = nested.iter().collect();
+            seen.sort_by_key(|it| it.0);
+            had.sort_by_key(|it| it.0);
+            assert_eq!(seen, had, "row {goal}");
+            assert_eq!(NestedOf::Cached(data.nested_goals).len(), had.len());
+        }
     }
 }
