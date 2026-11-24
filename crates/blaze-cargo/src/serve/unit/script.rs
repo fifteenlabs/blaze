@@ -765,7 +765,17 @@ fn out_files(files: Vec<OutFile>) -> Vec<(String, Arc<[u8]>)> {
     files.into_iter().filter_map(|file| Some((file.path, file.bytes?))).collect()
 }
 
-/// Every file under `dir`, by `/`-separated path: what a run outside the sandbox left.
+/// The largest file other than Rust source that [`walk`] makes the front end's.
+const LOADED_MOST: u64 = 1 << 20;
+
+/// Every file under `dir` that the front end holds, by `/`-separated path: what a run outside
+/// the sandbox left. Rust source of any size and every other file of at most [`LOADED_MOST`]
+/// bytes; a larger file stays on disk, where an `include!`, `include_str!` or `include_bytes!`
+/// that names it reads it as it reads any file outside the view (`base_db::Files::
+/// included_file`, kept current as the disk changes). Such a run's `OUT_DIR` is its build
+/// tree: CMake's, a nested cargo's target directory, the objects and archives it linked, which
+/// nothing but the link reads, from disk. Held whole, those of fifteen's cold build were
+/// 1.93 GiB of the heap in 92 files of up to 145 MiB, for the whole build (bcold60).
 fn walk(dir: &Path) -> Result<Vec<(String, Arc<[u8]>)>, String> {
     let mut out = Vec::new();
     let mut pending = vec![PathBuf::new()];
@@ -789,6 +799,14 @@ fn walk(dir: &Path) -> Result<Vec<(String, Arc<[u8]>)>, String> {
             if kind.is_dir() {
                 pending.push(rel);
             } else if kind.is_file() {
+                let source = rel.extension().is_some_and(|it| it == "rs");
+                let len = entry
+                    .metadata()
+                    .map_err(|error| format!("{}: {error}", entry.path().display()))?
+                    .len();
+                if !source && len > LOADED_MOST {
+                    continue;
+                }
                 let bytes = std::fs::read(entry.path())
                     .map_err(|error| format!("{}: {error}", entry.path().display()))?;
                 // alloc: once a file, its bytes moved into the one allocation the front end

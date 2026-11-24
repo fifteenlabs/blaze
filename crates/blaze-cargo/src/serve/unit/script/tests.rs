@@ -9,7 +9,8 @@ use blaze_usercode::run::OutFile;
 
 use super::{
     BYTES, CUT, LOOK, LOOK_EVERY, QUIET_MOST, Quiet, Stuck, TICK, TIMED, Writing,
-    checkout_without_git, failure, file_name, out_files, rechecks_in, verifies_in, with_reads,
+    LOADED_MOST, checkout_without_git, failure, file_name, out_files, rechecks_in, verifies_in,
+    walk, with_reads,
 };
 
 const RUN: Tag = Tag(5 << 32);
@@ -406,4 +407,28 @@ fn a_git_dependencys_script_that_found_no_repository_names_blazes_checkout() {
     let cause = report.facts.iter().find(|it| it.key == "cause").expect("the cause is a fact");
     let cause = format!("{:?}", cause.text);
     assert!(cause.contains(root) && cause.contains("has no `.git`"), "{cause}");
+}
+
+/// What a run outside the sandbox left in its `OUT_DIR` is made the front end's whole where it
+/// is Rust source or small, and left on disk where it is a larger file of anything else (an
+/// archive, an object, a nested build's target directory), which an include reads from there.
+#[test]
+fn an_outside_runs_large_build_tree_stays_on_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |rel: &str, len: u64| {
+        let at = dir.path().join(rel);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(at, vec![b'x'; len as usize]).unwrap();
+    };
+    let big = LOADED_MOST + 1;
+    write("bindings.rs", big);
+    write("generated/small.txt", 10);
+    write("generated/at_most.bin", LOADED_MOST);
+    write("libz.a", big);
+    write("build/CMakeFiles/z.dir/z.c.o", big);
+    write("target/release/deps/libcubeb.rlib", big);
+    let files = walk(dir.path()).unwrap();
+    let names: Vec<&str> = files.iter().map(|(path, _)| path.as_str()).collect();
+    assert_eq!(names, ["bindings.rs", "generated/at_most.bin", "generated/small.txt"]);
+    assert_eq!(files[0].1.len() as u64, big, "Rust source is loaded whatever its size");
 }
