@@ -760,20 +760,34 @@ pub(crate) fn executed(package_id: &str, output: &Output, out_dir: &str) -> Buil
 /// The files a run left in its `OUT_DIR`, by `/`-separated path under it, moved out of its
 /// value. A directory (no bytes) is no file: it is there on disk, which the run restored.
 /// The files of a run's result as the front end applies them ([`blaze_lower::Ran::files`]):
-/// each the result's own bytes, shared, never a copy.
+/// each the result's own bytes, shared, never a copy; those the front end holds
+/// ([`held_by_front_end`]), the rest on disk, where the run left them or [`start`] restored
+/// them. Held whole, the archives and objects of fifteen's sandboxed runs were 0.57 GiB of
+/// the heap for the whole cold build (bcold60).
 fn out_files(files: Vec<OutFile>) -> Vec<(String, Arc<[u8]>)> {
-    files.into_iter().filter_map(|file| Some((file.path, file.bytes?))).collect()
+    files
+        .into_iter()
+        .filter_map(|file| Some((file.path, file.bytes?)))
+        .filter(|(path, bytes)| held_by_front_end(path, bytes.len() as u64))
+        .collect()
+}
+
+/// Whether the front end holds a file of `len` bytes a run left at `path` in its `OUT_DIR`:
+/// Rust source of any size and every other file of at most [`LOADED_MOST`] bytes. A larger
+/// file stays on disk, where an `include!`, `include_str!` or `include_bytes!` that names it
+/// reads it as it reads any file outside the view (`base_db::Files::included_file`, kept
+/// current as the disk changes): an archive or object the run built, which only the link
+/// reads, from disk.
+fn held_by_front_end(path: &str, len: u64) -> bool {
+    path.ends_with(".rs") || len <= LOADED_MOST
 }
 
 /// The largest file other than Rust source that [`walk`] makes the front end's.
 const LOADED_MOST: u64 = 1 << 20;
 
-/// Every file under `dir` that the front end holds, by `/`-separated path: what a run outside
-/// the sandbox left. Rust source of any size and every other file of at most [`LOADED_MOST`]
-/// bytes; a larger file stays on disk, where an `include!`, `include_str!` or `include_bytes!`
-/// that names it reads it as it reads any file outside the view (`base_db::Files::
-/// included_file`, kept current as the disk changes). Such a run's `OUT_DIR` is its build
-/// tree: CMake's, a nested cargo's target directory, the objects and archives it linked, which
+/// Every file under `dir` that the front end holds ([`held_by_front_end`]), by `/`-separated
+/// path: what a run outside the sandbox left. Such a run's `OUT_DIR` is its build tree:
+/// CMake's, a nested cargo's target directory, the objects and archives it linked, which
 /// nothing but the link reads, from disk. Held whole, those of fifteen's cold build were
 /// 1.93 GiB of the heap in 92 files of up to 145 MiB, for the whole build (bcold60).
 fn walk(dir: &Path) -> Result<Vec<(String, Arc<[u8]>)>, String> {
@@ -799,19 +813,19 @@ fn walk(dir: &Path) -> Result<Vec<(String, Arc<[u8]>)>, String> {
             if kind.is_dir() {
                 pending.push(rel);
             } else if kind.is_file() {
-                let source = rel.extension().is_some_and(|it| it == "rs");
+                let path = rel.to_string_lossy().replace('\\', "/");
                 let len = entry
                     .metadata()
                     .map_err(|error| format!("{}: {error}", entry.path().display()))?
                     .len();
-                if !source && len > LOADED_MOST {
+                if !held_by_front_end(&path, len) {
                     continue;
                 }
                 let bytes = std::fs::read(entry.path())
                     .map_err(|error| format!("{}: {error}", entry.path().display()))?;
                 // alloc: once a file, its bytes moved into the one allocation the front end
                 // shares (the read buffer let go)
-                out.push((rel.to_string_lossy().replace('\\', "/"), Arc::<[u8]>::from(bytes)));
+                out.push((path, Arc::<[u8]>::from(bytes)));
             }
         }
     }

@@ -206,6 +206,22 @@ fn a_directory_the_run_left_is_no_file_of_it() {
     assert_eq!(out_files(files), [("gen/z.rs".to_owned(), std::sync::Arc::<[u8]>::from(&b"pub const Z: u8 = 1;"[..]))]);
 }
 
+/// A sandboxed run's files are the front end's as an outside run's are: Rust source and small
+/// files whole, a larger archive left on disk, where the run wrote it.
+#[test]
+fn a_sandboxed_runs_large_archive_stays_on_disk() {
+    let file = |path: &str, len: u64| OutFile {
+        path: path.to_owned(),
+        executable: false,
+        bytes: Some(std::sync::Arc::from(vec![b'x'; len as usize])),
+        link: None,
+    };
+    let big = LOADED_MOST + 1;
+    let files = vec![file("bindings.rs", big), file("libz.a", big), file("small.txt", 3)];
+    let kept: Vec<String> = out_files(files).into_iter().map(|(path, _)| path).collect();
+    assert_eq!(kept, ["bindings.rs", "small.txt"]);
+}
+
 /// A stamp of the live record at `size` bytes.
 fn record(size: u64) -> Done {
     Done::Stamped(vec![Stamp { ino: 7, size, mtime_ns: size, ctime_ns: size, mode: 0o100644 }])
