@@ -4558,8 +4558,8 @@ fn a_finished_dependency_is_served_from_the_image_written_mid_build_and_lets_go_
 }
 
 /// A served crate whose arena regrew (its bodies lowered again in it, as a later unit's
-/// codegen of its generics asks) is renewed (`unit::renew_served`, what a swap past three
-/// quarters of the memory does to served crates that regrew, `unit::Swap::regrown`): its arena
+/// codegen of its generics asks) is renewed (`unit::renew_served`, what a swap past half the
+/// memory does to served crates that regrew, `unit::Swap::regrown`): its arena
 /// goes back to what its image holds, it stays served, and its dependent's inference and MIR
 /// are those of a database that never served it. Without the renewal the regrown bodies stay
 /// in its arena.
@@ -4640,12 +4640,13 @@ fn a_daemon_past_half_its_memory_serves_its_finished_dependencies_whatever_the_c
     assert!(!super::Swap::pays(floor, 3 * GIB, all, 80 << 30, memory), "below the floor");
     assert!(super::Swap::pays(floor, 6 * GIB, 11 * GIB, 0, memory), "more than every other arena");
     assert!(super::Swap::pays(0, 0, all, 0, memory), "a floor of 0 swaps each crate");
-    // Served crates that regrew are renewed past three quarters of the memory, with or beside
-    // finished ones (bcold66: 13.9 GiB of served arenas at 513 units left, 0.4 finished).
-    assert!(super::Swap::renews(floor, GIB / 2, 11 * GIB, 64 << 30, memory), "regrown past three quarters");
-    assert!(super::Swap::renews(floor, GIB, GIB, 63 << 30, memory), "finished and regrown reach half the floor");
-    assert!(!super::Swap::renews(floor, GIB / 2, 11 * GIB, 60 << 30, memory), "under three quarters of the memory");
-    assert!(!super::Swap::renews(floor, GIB / 2, GIB, 70 << 30, memory), "under half the floor");
+    // Served crates that regrew are renewed past half the memory, with or beside finished ones
+    // (bcold66: 13.9 GiB of served arenas at 513 units left, 0.4 finished).
+    assert!(super::Swap::renews(floor, GIB / 2, 11 * GIB, 63 << 30, memory), "regrown past half the memory");
+    assert!(super::Swap::renews(floor, 3 * GIB, GIB, 42 << 30, memory), "finished and regrown reach the floor");
+    assert!(!super::Swap::renews(floor, GIB / 2, 11 * GIB, 30 << 30, memory), "under half the memory");
+    assert!(!super::Swap::renews(floor, GIB, 2 * GIB, 60 << 30, memory), "under the floor");
+    assert!(super::Swap::renews(floor, GIB, GIB + GIB / 2, 64 << 30, memory), "half the floor past three quarters");
     assert!(!super::Swap::renews(floor, 5 * GIB, 0, 70 << 30, memory), "nothing regrew");
     assert!(!super::Swap::renews(0, 0, 11 * GIB, 70 << 30, memory), "a floor of 0 renews nothing");
 }

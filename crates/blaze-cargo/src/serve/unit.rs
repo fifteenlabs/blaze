@@ -1288,7 +1288,7 @@ const SERVE_FINISHED_GIB: usize = 4;
 /// most of it finished dependencies, and was killed at 84 GiB by the last units' own work
 /// (bcold52, bcold55, bcold56).
 ///
-/// So a swap past three quarters of the memory also renews the served crates whose arenas regrew
+/// So a swap past half the memory also renews the served crates whose arenas regrew
 /// ([`Swap::renews`], [`renew_served`]): what the units that asked a served crate's generic
 /// bodies, signatures and impl lookups since it was served (or last renewed) left in its arena
 /// goes, and a unit still to compile asks again what it needs. It drops what a swap drops (the
@@ -1385,9 +1385,9 @@ impl Swap {
         let all = memo.held();
         let resident = crate::raw::memory::footprint(std::process::id()).unwrap_or(0);
         let pays = Swap::pays(floor, finished, all, resident, self.memory);
-        // Looked at only past three quarters of the memory, where a swap renews what regrew: a
-        // walk of every crate.
-        let (regrown, renew) = match self.floor != Some(0) && resident.saturating_mul(4) >= self.memory.saturating_mul(3) {
+        // Looked at only past half the memory, where a swap renews what regrew: a walk of every
+        // crate.
+        let (regrown, renew) = match self.floor != Some(0) && resident.saturating_mul(2) >= self.memory {
             true => self.regrown(db),
             false => (0, Vec::new_in(std::alloc::Global)),
         };
@@ -1414,7 +1414,7 @@ impl Swap {
         use blaze_memo::Id as _;
         let memo = blaze_memo::Database::memo(db);
         let mut regrown = 0;
-        // alloc: once a look past three quarters of the memory, a key per served crate that regrew
+        // alloc: once a look past half the memory, a key per served crate that regrew
         let mut renew = Vec::new_in(std::alloc::Global);
         for &krate in base_db::all_crates(db).iter() {
             if !hir_def::deps::is_served(db, krate) {
@@ -1432,19 +1432,21 @@ impl Swap {
     }
 
     /// Whether renewing served crates whose arenas regrew `regrown` bytes pays, beside finished
-    /// crates' arenas of `finished` bytes the same swap serves: the daemon holds at least three
-    /// quarters of its `memory`, where a few units' codegen takes the rest (bcold67: 64 -> 88
-    /// GiB in a minute at 9,001 units, its last swap at 58 GiB), and the two reach half the
-    /// floor. Not below: the crates the renewal drops get new ids, so the trait solver interns
-    /// their types again, and its tables, which nothing releases mid-build, grew from 3.4 GiB
-    /// (bcold66, no renewal) to 6.9 GiB over the six renewals bcold69 made from 42 GiB on,
-    /// while the served arenas regrew within a minute of each late one. Never at a floor of 0,
-    /// a test's setting that swaps each crate as it is finished.
+    /// crates' arenas of `finished` bytes the same swap serves: the daemon holds at least half
+    /// its `memory` and the two reach the floor, half the floor past three quarters of the
+    /// memory, where a few units' codegen takes the rest (bcold67: 64 -> 88 GiB in a minute at
+    /// 9,001 units, its last swap at 58 GiB). A renewal has a price: the crates it drops get
+    /// new ids, so the trait solver interns their types again, and its tables, which nothing
+    /// releases mid-build, went from 3.4 GiB (bcold66, no renewal) to 6.9 over the six renewals
+    /// bcold69 made from 42 GiB on. Renewing only past three quarters held them to 4.5 GiB but
+    /// went less far (bcold70: 9,094 units, against bcold69's 9,264). Never at a floor of 0, a
+    /// test's setting that swaps each crate as it is finished.
     fn renews(floor: usize, finished: usize, regrown: usize, resident: u64, memory: u64) -> bool {
-        floor > 0
-            && regrown > 0
-            && resident.saturating_mul(4) >= memory.saturating_mul(3)
-            && finished + regrown >= floor / 2
+        let floor = match resident.saturating_mul(4) >= memory.saturating_mul(3) {
+            true => floor / 2,
+            false => floor,
+        };
+        floor > 0 && regrown > 0 && resident.saturating_mul(2) >= memory && finished + regrown >= floor
     }
 
     /// Whether serving the finished crates now pays, their arenas holding `finished` bytes of
