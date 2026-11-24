@@ -2989,6 +2989,24 @@ impl Store {
         self.hot.evict(bytes).map_or(0, |swept| swept.freed)
     }
 
+    /// One lap of its pool's sweep while a build reads: the pages nothing pinned or read again
+    /// since the sweep last came by, given back; what was read again has its lap. What a daemon
+    /// keeping its pool near a bound asks once in a while, where [`Store::evict_pool`]'s up to
+    /// two laps a call clear a page's second chance and take it in the same call, so a page
+    /// many tasks read is given back and loaded again every call. The bytes given back. The
+    /// pins of tasks that have ended are let go first; 0 on a store whose misses are pumped.
+    pub fn sweep_pool(&mut self) -> u64 {
+        self.tidy();
+        if self.hot.pumped() {
+            return 0;
+        }
+        let old = self.shared.fresh_owned();
+        self.limbo.retire(old);
+        self.limbo.collect();
+        self.shared.pins_let_go();
+        self.hot.trim().map_or(0, |swept| swept.freed)
+    }
+
     /// Its pool's pages that nothing read again since the sweep last came by, given back to
     /// the kernel: one lap, so what the last builds read more than once stays for the next
     /// edit and a pool nothing reads is gone after two. What an idle daemon asks, once a

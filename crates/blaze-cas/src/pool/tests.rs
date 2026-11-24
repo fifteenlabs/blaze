@@ -78,7 +78,7 @@ use blaze_sim::{Config as SimConfig, Tape};
 
 use super::{
     Append, BLOCK, Ended, FileId, Give, Kernel, LoadFailure, Loads, Opened, Optimistic, PAGE, PinSet, Pins,
-    Plant, Pool, PoolError, PrefetchCounts, Rank, ReadStep, Reading, Run, Seen, State, WINDOW, Window, Windows,
+    Plant, Pool, PoolError, PrefetchCounts, Rank, ReadStep, Reading, Run, Seen, State, WAITS_MOST, WINDOW, Window, Windows,
     checks_of,
     drive::Loader,
     evict::{Sweep, Visit},
@@ -1634,6 +1634,33 @@ fn the_sweep_takes_a_page_read_once_and_passes_over_one_read_again() {
     assert_eq!(visit(&mut world), Visit::Taken { page }, "its lap over");
     world.sweep.give(&world.pool).unwrap();
     world.check().unwrap_or_else(|broke| panic!("{broke}"));
+}
+
+/// A reader that finds its page being given back spins until the sweep's batch ends, however
+/// long that takes, and that eviction counts one wait of [`WAITS_MOST`]: counted a spin each,
+/// readers starved inside one batch of the daemon's pool give-back and their records were said
+/// corrupt (fifteen's cold build, bcold71). A page evicted again (a new version) is a new wait.
+#[test]
+fn a_reader_spinning_on_one_eviction_counts_one_wait() {
+    let plan = quiet_plan();
+    let mut world = World::new(&plan, Plant::None).unwrap_or_else(|broke| panic!("{broke}"));
+    let page = world.files[0].window.first_page();
+    read_once(&mut world, &plan);
+    assert_eq!(world.sweep.visit(&world.pool, &world.windows), Visit::Taken { page });
+    let (at, len) = world.place(0, 0);
+    let mut reading = Reading::new(at, len);
+    for spin in 0..2 * WAITS_MOST {
+        match reading.step(&world.pool) {
+            ReadStep::Spin { page: spun } => assert_eq!(spun, page),
+            _ => panic!("spin {spin}: a reading of a page being given back spins"),
+        }
+    }
+    assert_eq!(reading.waits, 1, "one eviction, one wait");
+    world.sweep.give(&world.pool).unwrap();
+    match reading.step(&world.pool) {
+        ReadStep::NeedSlot => {}
+        _ => panic!("once given back, the page is the reading's to load"),
+    }
 }
 
 /// The invariant ([`Sweep::lap`]): one lap visits at most the open pages, gives back no page

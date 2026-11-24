@@ -4057,13 +4057,17 @@ impl<D: Driver, S: Steps> Daemon<D, S> {
         self.puts_looked = now;
         // What the commits wrote stays in the stores' pools as loaded pages (`blaze_cas`'s
         // pool, `append`), and nothing sets the pool's budget, so no load's sweep gives them
-        // back: past `POOL_HELD_MOST` the loop gives back what nothing pins or read since.
+        // back: past `POOL_HELD_MOST` the loop gives back what nothing pins or read since, one
+        // lap a look. Asked for the bytes past it (`evict_pool`), a sweep of two laps took the
+        // pages fifteen's last codegens read again and again every second, loaded them again,
+        // and starved their readers (bcold71: records said corrupt, "evicted as fast as it is
+        // loaded"), its pool held at 1.00 GiB.
         let pooled = blaze_mem::tag::snapshot().get(blaze_mem::Tag::Pool).live;
         if pooled > POOL_HELD_MOST {
             let mut freed = 0;
             for store in [&mut self.store, &mut self.std] {
                 if store.ready() && pooled - freed > POOL_HELD_MOST {
-                    freed += store.evict_pool(pooled - freed - POOL_HELD_MOST);
+                    freed += store.sweep_pool();
                 }
             }
             tracing::info!(target: "blaze", pooled, freed, "the stores' pools given back past what the loop keeps");
