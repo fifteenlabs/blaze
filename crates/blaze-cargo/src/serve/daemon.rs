@@ -238,11 +238,18 @@ const MEMORY_LOG_EVERY: Duration = Duration::from_secs(30);
 /// walk of their pages, so not at every word of pressure.
 const PURGE_EVERY: Duration = Duration::from_secs(1);
 /// How often, at most, the daemon's own footprint past half the memory it may hold asks the
-/// purger for a purge ([`Daemon::plot`]). The system's pressure never comes on a machine with
+/// purger for a purge ([`Daemon::plot`]), and only while the allocators keep at least
+/// [`OWN_PURGE_KEPT`] freed and resident. The system's pressure never comes on a machine with
 /// more memory than the daemon may hold, so the system allocator's zones kept every page freed
 /// to them: up to 7.9 GiB freed and resident in the tail of fifteen's cold build, killed at 84
-/// GiB with two tasks running (bcold72).
-const OWN_PURGE_EVERY: Duration = Duration::from_secs(5);
+/// GiB with two tasks running (bcold72). A purge holds each zone's lock while it walks it, and
+/// every worker that allocates waits: asked every 5 s, the purges ran back to back and the
+/// build's 14 tasks ran on one core (bcold74, 7 units in 6 minutes).
+const OWN_PURGE_EVERY: Duration = Duration::from_secs(60);
+
+/// What the allocators keep freed and resident before the daemon's own footprint asks a purge
+/// ([`OWN_PURGE_EVERY`]).
+const OWN_PURGE_KEPT: u64 = 2 << 30;
 /// How long one unit's step runs, while no other ends, before what every thread is inside is
 /// written to the log ([`Daemon::watch`]): a warning, never a failure.
 const LONG_STEP: Duration = Duration::from_secs(300);
@@ -253,8 +260,8 @@ const STILL_NAMED: usize = 64;
 /// time it did, in a daemon that may hold `memory`: past half of it, once an
 /// [`OWN_PURGE_EVERY`].
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
-fn own_purge_due(bytes: u64, memory: u64, since: Duration) -> bool {
-    memory > 0 && bytes.saturating_mul(2) >= memory && since >= OWN_PURGE_EVERY
+fn own_purge_due(bytes: u64, kept: u64, memory: u64, since: Duration) -> bool {
+    memory > 0 && bytes.saturating_mul(2) >= memory && kept >= OWN_PURGE_KEPT && since >= OWN_PURGE_EVERY
 }
 
 #[cfg(test)]
@@ -264,10 +271,12 @@ mod own_purge_tests {
     #[test]
     fn a_daemon_past_half_its_memory_asks_a_purge_once_a_while() {
         let gib = 1u64 << 30;
-        assert!(own_purge_due(42 * gib, 84 * gib, OWN_PURGE_EVERY));
-        assert!(!own_purge_due(41 * gib, 84 * gib, OWN_PURGE_EVERY), "under half");
-        assert!(!own_purge_due(80 * gib, 84 * gib, OWN_PURGE_EVERY / 2), "asked a moment ago");
-        assert!(!own_purge_due(80 * gib, 0, OWN_PURGE_EVERY), "no memory said");
+        let kept = OWN_PURGE_KEPT;
+        assert!(own_purge_due(42 * gib, kept, 84 * gib, OWN_PURGE_EVERY));
+        assert!(!own_purge_due(41 * gib, kept, 84 * gib, OWN_PURGE_EVERY), "under half");
+        assert!(!own_purge_due(80 * gib, kept - 1, 84 * gib, OWN_PURGE_EVERY), "little kept");
+        assert!(!own_purge_due(80 * gib, kept, 84 * gib, OWN_PURGE_EVERY / 2), "asked a moment ago");
+        assert!(!own_purge_due(80 * gib, kept, 0, OWN_PURGE_EVERY), "no memory said");
     }
 }
 
@@ -3260,7 +3269,7 @@ impl<D: Driver, S: Steps> Daemon<D, S> {
             blaze_profile::plot(Plot::Footprint, bytes);
             let kept = blaze_graph::arena::kept_of(&memory, bytes);
             blaze_profile::plot(Plot::AllocatorKeptBytes, kept);
-            if own_purge_due(bytes, self.memory, now.saturating_sub(self.own_given_back)) {
+            if own_purge_due(bytes, kept, self.memory, now.saturating_sub(self.own_given_back)) {
                 self.own_given_back = now;
                 crate::raw::memory::purger().ask();
             }
