@@ -769,6 +769,21 @@ enum Stopping {
 /// admission decides on, so one long task is still read this often. No task's end waits for it.
 const MEASURES_EVERY: Duration = Duration::from_millis(10);
 
+/// The bytes a store's segments may hold undrained before the loop commits them
+/// ([`Daemon::puts_turn`]): two of a commit's drains (`blaze_cas`'s `DRAIN_MOST`, 128 MiB), so
+/// a cold build commits some 30 times rather than holding gigabytes to its snapshot.
+const PUTS_FLUSH_FROM: u64 = 256 << 20;
+
+/// What the stores' pools may hold before the loop gives back their unpinned pages
+/// ([`Daemon::puts_turn`]): with the stores committed as a build puts, the pool took every
+/// committed byte as a loaded page and held 4.3 GiB when fifteen's cold build was killed at 84
+/// GiB (bcold67), where 0.63 was its most before.
+const POOL_HELD_MOST: u64 = 1 << 30;
+
+/// How often the loop looks at what the stores hold undrained: the look walks each segment's
+/// chunks past its drain.
+const PUTS_LOOK_EVERY: Duration = Duration::from_secs(1);
+
 /// What ends the loop's wait for its driver between turns, besides the driver's own completions
 /// (a client's connection or request, a file, a child, a watch): the timer the loop set, and
 /// why. Named by the wait's span, so the loop's time between turns says what it waited on.
@@ -1048,6 +1063,9 @@ pub struct Daemon<D: Driver, S: Steps> {
     /// Whether the system's memory pressure is watched ([`PRESSURE`]): from the start until its
     /// watch fails (no source here) or is undone at the stop.
     pressure_watched: bool,
+    /// When the loop last looked at what its stores' segments hold undrained
+    /// ([`Daemon::puts_turn`]).
+    puts_looked: Duration,
     /// The collector of what blaze keeps on disk ([`super::gc`]): `blaze serve`'s daemon's
     /// alone ([`Daemon::collect`]), as a test's daemons share no disk of their own.
     gc: Option<super::gc::Gc>,
@@ -2063,6 +2081,7 @@ impl<D: Driver, S: Steps> Daemon<D, S> {
             solo: blaze_certify::kept::Take::new(SOLO_ROWS),
             solo_looked: None,
             pressure_watched: true,
+            puts_looked: Duration::ZERO,
             gc: None,
             settles: None,
             collects: None,
@@ -2697,6 +2716,7 @@ impl<D: Driver, S: Steps> Daemon<D, S> {
         }
         self.between();
         self.settle_turn();
+        self.puts_turn();
         self.collect_turn();
         // A stalled job's leases end once its tasks let go of it.
         self.jobs.release_leases();
@@ -4007,6 +4027,57 @@ impl<D: Driver, S: Steps> Daemon<D, S> {
                 }
             }
             self.settling = false;
+        }
+    }
+
+    /// Commits what the home store and the machine's layer hold in their writers' segments
+    /// once [`PUTS_FLUSH_FROM`] bytes wait undrained in either ([`Store::undrained`]), looked
+    /// at once every [`PUTS_LOOK_EVERY`], whatever the daemon is doing: a commit copies them
+    /// into packs and the segments' memory goes at the next grace.
+    ///
+    /// Before it nothing flushed the stores while a build ran: a unit's records and outputs
+    /// (into the home), a sealed unit's (into the layer), the expansions kept, were put as each
+    /// ended and committed with the build's snapshot. So every value a cold build made stayed
+    /// in memory to its end: fifteen's held 6.5 GiB of segments (`Tag::Store`) when it was
+    /// killed at 84 GiB, 8,965 units in (bcold66), where the one commit made 443 s in had
+    /// taken them from 1.66 GiB to 0.38. A read of a committed value reads its pack, through
+    /// the page cache: a put is readable from its segment and from its pack the same.
+    fn puts_turn(&mut self) {
+        // A task off the loop that waits for its puts through the process's handle asked for a
+        // commit ([`blaze_cas::Handle::ask_commit`]): a swap's images (`unit::deps`'s
+        // `Images::commit_made`). A flush during a commit is taken as that commit ends.
+        if self.store.ready() && blaze_cas::Handle::installed().is_some_and(blaze_cas::Handle::take_commit_ask) {
+            tracing::info!(target: "blaze", undrained = self.store.undrained(), "a store commit asked off the loop");
+            self.store.flush(&mut self.effects);
+        }
+        let now = self.driver.now();
+        if self.stopping.is_some() || now.saturating_sub(self.puts_looked) < PUTS_LOOK_EVERY {
+            return;
+        }
+        self.puts_looked = now;
+        // What the commits wrote stays in the stores' pools as loaded pages (`blaze_cas`'s
+        // pool, `append`), and nothing sets the pool's budget, so no load's sweep gives them
+        // back: past `POOL_HELD_MOST` the loop gives back what nothing pins or read since.
+        let pooled = blaze_mem::tag::snapshot().get(blaze_mem::Tag::Pool).live;
+        if pooled > POOL_HELD_MOST {
+            let mut freed = 0;
+            for store in [&mut self.store, &mut self.std] {
+                if store.ready() && pooled - freed > POOL_HELD_MOST {
+                    freed += store.evict_pool(pooled - freed - POOL_HELD_MOST);
+                }
+            }
+            tracing::info!(target: "blaze", pooled, freed, "the stores' pools given back past what the loop keeps");
+        }
+        for (store, which) in [(&mut self.store, "home"), (&mut self.std, "layer")] {
+            if !store.ready() || store.committing() {
+                continue;
+            }
+            let undrained = store.undrained();
+            if undrained < PUTS_FLUSH_FROM {
+                continue;
+            }
+            tracing::info!(target: "blaze", store = which, undrained, "a store's puts committed as they grow");
+            store.flush(&mut self.effects);
         }
     }
 

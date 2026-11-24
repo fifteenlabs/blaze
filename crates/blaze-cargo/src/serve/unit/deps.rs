@@ -715,6 +715,10 @@ pub(crate) fn differences(kept: &Kept) -> Result<(), ApiError> {
     Err(ApiError::new(what, None))
 }
 
+/// How long a mid-build store waits for the daemon's loop to commit the images it made before
+/// it serves them from their copies instead ([`Images::commit_made`]).
+const COMMIT_MADE_WITHIN: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// What [`store_finished`] did: the crates whose images it wrote, which the next [`serve`] of
 /// their units reads from them, and those it could not image (each said by `hir_def::deps`'s
 /// store), which stay lowered for the rest of the build.
@@ -789,6 +793,11 @@ pub(crate) fn store_finished(
     // What this store asked is what the serve reads before the loop puts it: no other task
     // asks while the front end is exclusive.
     images.keep_made(&before);
+    let committed = images.commit_made(COMMIT_MADE_WITHIN);
+    crate::serve::said::logged!(INFO,
+        "blaze serve: a mid-build store's images committed, {:.2} GiB of copies let go",
+        committed as f64 / f64::from(1 << 30)
+    );
     images.entries_asked_read.store(true, std::sync::atomic::Ordering::Release);
     for (key, why) in &stored.refused {
         session.refused.insert(*key, why.to_string());
@@ -1874,6 +1883,54 @@ impl Images {
             let held = Arc::new(InStore::Copied(blaze_format::Aligned::copy_from(bytes))) as ImageBuf;
             made.insert(key, held);
         }
+    }
+
+    /// Puts every value a mid-build store made ([`Images::made`]) into the home store through
+    /// the process's handle, asks the daemon's loop for a commit ([`blaze_cas::Handle::ask_commit`])
+    /// and waits up to `within` for it to make them durable; then lets go of the made copies,
+    /// so the serve right after reads each from its pack, mapped ([`InStore::of`]), as a later
+    /// build would. The home is where the build's end put them ([`store`]: mid-build crates are
+    /// not among its layered ones). Gives the bytes let go: none with no handle installed, with
+    /// reads lent to the tasks in line (the simulation, whose loop does not turn while this
+    /// waits), when the store refuses a value (the build's end says it), or when the wait runs
+    /// out; then the copies stay, read as before.
+    ///
+    /// Held, the copies were 2.44 GiB of fifteen's cold build's heap when it was killed at 84 GiB
+    /// (bcold66, three swaps): an arena served from a copy holds it for the rest of the build.
+    fn commit_made(&self, within: std::time::Duration) -> usize {
+        let Some(handle) = blaze_cas::Handle::installed() else { return 0 };
+        if !matches!(self.stores.reads(), crate::serve::direct::Reads::Native { .. }) {
+            return 0;
+        }
+        let made = self.made.pin();
+        // alloc: once per mid-build store, a key per value it made
+        let keys: Vec<ContentId> = made.keys().copied().collect();
+        let mut tickets = blaze_cas::Tickets::default();
+        let mut bytes = 0;
+        for key in &keys {
+            let Some(held) = made.get(key) else { continue };
+            match handle.put(Key(*key), Kind::Query, held.bytes()) {
+                Ok(ticket) => tickets.add(ticket),
+                Err(_) => return 0,
+            }
+            bytes += held.bytes().len();
+        }
+        let span = tracing::info_span!(target: "blaze", "a swap's images committed", values = keys.len(), bytes).entered();
+        let deadline = blaze_profile::clock::mono_ns() + within.as_nanos() as i64;
+        while tickets.pending(|ticket| handle.durable(ticket)).is_some() {
+            if blaze_profile::clock::mono_ns() >= deadline {
+                tracing::warn!(target: "blaze", bytes, "a swap's images were not made durable in time: their copies stay");
+                return 0;
+            }
+            // Asked again each look: a commit under way when it was first asked may not take them.
+            handle.ask_commit();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        drop(span);
+        for key in &keys {
+            made.remove(key);
+        }
+        bytes
     }
 
     /// The keys asked into `puts` since the last take.
