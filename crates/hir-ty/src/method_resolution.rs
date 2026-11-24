@@ -528,7 +528,7 @@ pub(crate) type StoredImplMethod = Result<
 /// [`lookup_impl_method_query`], memoized: codegen asks the same trait method with the same
 /// arguments many times per build and again on every edit, and each ask re-runs trait
 /// selection in a fresh inference context.
-#[blaze_memo::tracked(cycle_result = lookup_impl_method_cycle_result, returns(clone), mem_tag = Infer)]
+#[blaze_memo::tracked(cycle_result = lookup_impl_method_cycle_result, returns(clone), pass, mem_tag = Infer)]
 pub(crate) fn lookup_impl_method_stored(
     db: &Db,
     env: crate::traits::StoredParamEnvAndCrate,

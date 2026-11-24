@@ -451,7 +451,7 @@ fn univariant_of(
     )?)
 }
 
-#[blaze_memo::tracked(cycle_result = layout_of_ty_cycle_result, returns(clone), owns, mem_tag = Infer)]
+#[blaze_memo::tracked(cycle_result = layout_of_ty_cycle_result, returns(clone), owns, pass, mem_tag = Infer)]
 pub fn layout_of_ty_query(
     db: &Db,
     ty: StoredTy,

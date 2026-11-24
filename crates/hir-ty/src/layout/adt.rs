@@ -26,7 +26,7 @@ use crate::{
     traits::StoredParamEnvAndCrate,
 };
 
-#[blaze_memo::tracked(cycle_result = layout_of_adt_cycle_result, returns(clone), owns, mem_tag = Infer)]
+#[blaze_memo::tracked(cycle_result = layout_of_adt_cycle_result, returns(clone), owns, pass, mem_tag = Infer)]
 pub fn layout_of_adt_query(
     db: &Db,
     def: AdtId,

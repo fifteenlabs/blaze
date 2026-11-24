@@ -363,3 +363,54 @@ fn the_goals_a_pass_solves_are_let_go_with_the_pass() {
     }
     assert_eq!(blocks[0], blocks[1]);
 }
+
+/// How many entries of the query named `kind` the arenas of `db`'s snapshot hold.
+fn in_arenas(db: &TestDB, kind: &str) -> usize {
+    let memo = blaze_memo::Database::memo(db);
+    memo.arenas().map(|it| memo.entries(it, kind)).sum()
+}
+
+/// The invariant: what codegen asks per instance (a type's layout, and as it, the impl method a
+/// call resolves to and a type's fact) is the pass's own where its arena does not hold it
+/// already, and freed with the pass. Homed in the crate of the type or the method, as they
+/// were until 2026-11-24, every unit's instances stayed in their crates' arenas for the build:
+/// 16 GiB of arenas of crates already served from their images (turso_core 3.0 GiB: 119 k
+/// layouts, 106 k impl method lookups, 160 k type facts) when fifteen's cold build was killed
+/// at 84 GiB (bcold63). A second pass lays them out the same; the control: asked through the
+/// database, they are arena entries.
+#[test]
+fn the_layouts_a_pass_asks_are_its_own() {
+    let fx = fixture::db(SOLVES);
+    let _ = fx.only_file();
+    let db = fx.into_db();
+    let layouts = hir_ty::layout::layout_of_ty_query::KIND_NAME;
+    let lay_out = |db: &TestDB| -> Vec<String> {
+        let dup = function(db, "dup");
+        let def: InferBodyId<'_> = dup.into();
+        let env = ParamEnvAndCrate {
+            param_env: db.trait_environment(def.generic_def(db)),
+            krate: dup.module(db).krate(db),
+        }
+        .store();
+        let body = db.mir_body(def).expect("the MIR of `dup`");
+        body.locals
+            .iter()
+            .map(|(_, local)| format!("{:?}", hir_ty::layout::layout_of_ty_query(db, local.ty, env).map(|it| it.size)))
+            .collect()
+    };
+    let pass = |db: &TestDB| -> (Vec<String>, usize) {
+        let pass = db.in_pass();
+        blaze_memo::attach(&pass, || {
+            let laid = lay_out(&pass);
+            (laid, pass.pass().expect("a pass's database").entries(layouts))
+        })
+    };
+    let (laid, in_pass) = pass(&db);
+    assert!(in_pass > 0, "the pass laid out no type");
+    assert_eq!(in_arenas(&db, layouts), 0, "a layout the pass asked is in an arena after it");
+    let (again, _) = pass(&db);
+    assert_eq!(again, laid, "another pass lays the types out the same");
+    let through_db = blaze_memo::attach(&db, || lay_out(&db));
+    assert_eq!(through_db, laid, "the pass's layouts are the database's");
+    assert!(in_arenas(&db, layouts) > 0, "the control: through the database, its arena's");
+}
