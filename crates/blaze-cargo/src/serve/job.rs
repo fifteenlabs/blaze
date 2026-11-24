@@ -53,6 +53,8 @@ mod said;
 mod slab;
 #[blaze::sans_io]
 pub(super) mod standing;
+#[blaze::sans_io]
+mod wide;
 mod written;
 #[cfg(test)]
 mod tests;
@@ -8416,6 +8418,13 @@ impl<S: Steps> Jobs<S> {
             _ if hops.get(at) == Some(&true) => STANDS,
             _ => super::unit::phases(kind, unit),
         };
+        let wide_at_once = match wide::at_once(&input.config.invocation.env) {
+            Ok(it) => it,
+            Err(what) => {
+                self.end(w, id, false, Some(ApiError::new(what, None)));
+                return;
+            }
+        };
         // Each built unit's last node, by its place after the batch's first; `u32::MAX` for one
         // not built. A unit's first node waits for the last of each unit it depends on.
         let mut last = vec![u32::MAX; all.len()]; // alloc: once per build
@@ -8444,6 +8453,41 @@ impl<S: Steps> Jobs<S> {
         let count = u32::try_from(units_of.len()).expect("under 2^32 nodes");
         let mut nodes = w.plane.fresh(count, names, all_deps);
         let first = nodes.first();
+        // The wide units' codegens, each waiting for the one so many before it ([`wide`]).
+        let codegen_of = |at: usize| {
+            let phases = phases_of(at, &all[at]);
+            let index = phases.iter().position(|it| *it == Phase::Codegen)?;
+            Some(NodeId(first.0 + last[at] + 1 - phases.len() as u32 + index as u32))
+        };
+        let chained = match wide_at_once {
+            None => vec![None; all.len()], // alloc: once per build, a link a unit
+            Some(at_once) => {
+                // alloc: once per build, each unit's dependencies
+                let unit_deps: Vec<Vec<usize>> = all
+                    .iter()
+                    .map(|unit| unit.dependencies.iter().map(|dep| dep.index).collect())
+                    .collect();
+                // alloc: once per build, a flag a unit
+                let codegen: Vec<bool> =
+                    (0..all.len()).map(|at| last[at] != u32::MAX && codegen_of(at).is_some()).collect();
+                let chained = wide::chains(&unit_deps, &codegen, at_once);
+                let mut wide = String::new(); // alloc: once per build, a line of the log
+                for (unit, waits) in all.iter().zip(&chained) {
+                    let Some(waits) = waits else { continue };
+                    node_name(&mut name, unit, &packages);
+                    let unit = name.clone(); // alloc: once a wide unit, its name in the log
+                    node_name(&mut name, &all[*waits as usize], &packages);
+                    wide.push_str(if wide.is_empty() { "" } else { ", " });
+                    wide.push_str(&format!("{unit} after {name}")); // alloc: once a wide unit
+                }
+                if !wide.is_empty() {
+                    crate::serve::said::logged!(INFO,
+                        "blaze serve: wide units' codegens wait for each other, {at_once} at once: {wide}",
+                    );
+                }
+                chained
+            }
+        };
         // alloc: a deps buffer, once per build, reused by every unit
         let mut deps = Vec::new();
         let mut next = first.0;
@@ -8528,7 +8572,11 @@ impl<S: Steps> Jobs<S> {
                     deps.clear();
                     match phase {
                         Phase::Names => {}
-                        Phase::Bodies | Phase::Codegen => deps.push(of(Phase::Names)),
+                        Phase::Bodies => deps.push(of(Phase::Names)),
+                        Phase::Codegen => {
+                            deps.push(of(Phase::Names));
+                            deps.extend(chained[at].and_then(|it| codegen_of(it as usize)));
+                        }
                         Phase::Link => deps.extend([of(Phase::Bodies), of(Phase::Codegen)]),
                         Phase::Store => deps.push(NodeId(base + index as u32 - 1)),
                     }
