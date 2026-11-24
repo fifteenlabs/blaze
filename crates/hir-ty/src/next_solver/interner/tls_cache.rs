@@ -37,7 +37,7 @@ use std::{
     hash::BuildHasher,
     mem,
     ptr::{self, NonNull},
-    sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering},
 };
 
 /// The search graph's cache, with the lifetime of the interner it is used through erased: it
@@ -185,6 +185,9 @@ struct Shared<'p, K, S, T> {
     /// A contended one blocks the thread (an OS wait, not a fiber's park) inside the lock's
     /// own `wait` span, which names it [`LOCK`].
     slots: Lock<Slots<'p, Generation<K, S, T>>>,
+    /// How many generations the limbo held when the lock was last let go: a make into an empty
+    /// slot scans the reclaim slots and takes what passed only while some wait.
+    waiting: AtomicUsize,
 }
 
 /// A table's way into its pool: the cache it makes generations from, and the limbo holding
@@ -319,6 +322,7 @@ where
                 limbo: Limbo::new(pool)
                     .unwrap_or_else(|error| panic!("the trait solver's cache: {error}")),
             }),
+            waiting: AtomicUsize::new(0),
         }
     }
 
@@ -449,13 +453,21 @@ where
         // The scan only where this replace will retire a generation, and so take passed ones:
         // never into an empty slot, nor into one another thread has changed already (a swap
         // that loses after this load still pays one).
+        //
+        // A make into an empty slot scans too while the limbo holds any: a renewal or a release
+        // of crates (`retire`) empties the slots of every crate at once, inside its task, so
+        // none of what it retired has passed then, and every use after it makes into an empty
+        // slot. Taken only by a replace, all of it waited for the next revision's replaces:
+        // the global goals of every crate a renewal dropped, 3.2 GiB at bcold69's kill.
         let retiring = match NonNull::new(held) {
             None => None,
             Some(held) => match self.generations[at].load(Ordering::Acquire) {
-                now if now == held.as_ptr() => Some((held, Horizon::now())),
+                now if now == held.as_ptr() => Some(held),
                 won => return Err(self.won(won, key, state)),
             },
         };
+        let horizon = (retiring.is_some() || self.waiting.load(Ordering::Acquire) > 0)
+            .then(Horizon::now);
         let generation =
             Generation { key, state, referenced: AtomicBool::new(true), value: T::default() };
         let mut slots = self.slots.lock();
@@ -474,14 +486,15 @@ where
             return Err(self.won(won, key, state));
         }
         self.hints[at].store(hint, Ordering::Release);
-        let passed = retiring.map(|(held, horizon)| {
+        if let Some(held) = retiring {
             // SAFETY: every generation in a slot was published from `into_raw` of this table's
             // pool, and the swap above unlinked `held`: one swap alone can, so this is the one
             // place that takes it back; the limbo lets it go only after every task that may
             // have loaded it has ended.
             slots.limbo.retire(unsafe { Pooled::from_raw(self.pool, held) });
-            slots.limbo.take_passed::<PASSED>(horizon)
-        });
+        }
+        let passed = horizon.map(|horizon| slots.limbo.take_passed::<PASSED>(horizon));
+        self.waiting.store(slots.limbo.len(), Ordering::Release);
         held_for_field_updates(scans);
         drop(slots);
         // The generations past their grace are dropped with the lock let go: a crate's cache is
@@ -534,8 +547,12 @@ where
         // none past its grace: at most its length over `PASSED` rounds.
         loop {
             let horizon = Horizon::now();
-            let passed =
-                self.slots.lock().limbo.take_passed::<PASSED>(horizon);
+            let passed = {
+                let mut slots = self.slots.lock();
+                let passed = slots.limbo.take_passed::<PASSED>(horizon);
+                self.waiting.store(slots.limbo.len(), Ordering::Release);
+                passed
+            };
             if passed.is_empty() {
                 break;
             }
@@ -1068,6 +1085,31 @@ mod tests {
             thread::yield_now();
         }
         assert_eq!(MARKED_DROPPED.load(Ordering::Relaxed), 1);
+    }
+
+    /// A renewal's retire, inside its task: every slot emptied, nothing it retired past its
+    /// grace yet. The uses after it make into empty slots, and those take what passed since.
+    /// Run in a process of its own, as a grace is process-wide.
+    #[test]
+    fn what_a_retire_left_in_the_limbo_goes_with_the_makes_into_empty_slots_after_it() {
+        if std::env::var_os(CHILD).is_none() {
+            in_own_process("what_a_retire_left_in_the_limbo_goes_with_the_makes_into_empty_slots_after_it");
+            return;
+        }
+        let table = table::<Marked>(4);
+        let retired = key();
+        {
+            let task = blaze_reclaim::enter();
+            table.of(&task, retired, 0).0.store(true, Ordering::Relaxed);
+            table.clear();
+            assert_eq!(table.waiting.load(Ordering::Acquire), 1, "retired inside the task");
+        }
+        assert_eq!(MARKED_DROPPED.load(Ordering::Relaxed), 0);
+        let task = blaze_reclaim::enter();
+        table.of(&task, key(), 0);
+        drop(task);
+        assert_eq!(MARKED_DROPPED.load(Ordering::Relaxed), 1, "the make into an empty slot took it");
+        assert_eq!(table.waiting.load(Ordering::Acquire), 0);
     }
 
     /// Once armed, its drop waits for another thread to make a value of its table: what a
