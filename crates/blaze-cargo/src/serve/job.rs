@@ -8459,8 +8459,9 @@ impl<S: Steps> Jobs<S> {
             let index = phases.iter().position(|it| *it == Phase::Codegen)?;
             Some(NodeId(first.0 + last[at] + 1 - phases.len() as u32 + index as u32))
         };
-        let chained = match wide_at_once {
-            None => vec![None; all.len()], // alloc: once per build, a link a unit
+        let wide::Chains { after: chained, wide: is_wide } = match wide_at_once {
+            // alloc: once per build, a link and a flag a unit
+            None => wide::Chains { after: vec![None; all.len()], wide: vec![false; all.len()] },
             Some(at_once) => {
                 // alloc: once per build, each unit's dependencies
                 let unit_deps: Vec<Vec<usize>> = all
@@ -8470,9 +8471,9 @@ impl<S: Steps> Jobs<S> {
                 // alloc: once per build, a flag a unit
                 let codegen: Vec<bool> =
                     (0..all.len()).map(|at| last[at] != u32::MAX && codegen_of(at).is_some()).collect();
-                let chained = wide::chains(&unit_deps, &codegen, at_once);
+                let chains = wide::chains(&unit_deps, &codegen, at_once);
                 let mut wide = String::new(); // alloc: once per build, a line of the log
-                for (unit, waits) in all.iter().zip(&chained) {
+                for (unit, waits) in all.iter().zip(&chains.after) {
                     let Some(waits) = waits else { continue };
                     node_name(&mut name, unit, &packages);
                     let unit = name.clone(); // alloc: once a wide unit, its name in the log
@@ -8485,7 +8486,7 @@ impl<S: Steps> Jobs<S> {
                         "blaze serve: wide units' codegens wait for each other, {at_once} at once: {wide}",
                     );
                 }
-                chained
+                chains
             }
         };
         // alloc: a deps buffer, once per build, reused by every unit
@@ -8576,6 +8577,9 @@ impl<S: Steps> Jobs<S> {
                         Phase::Codegen => {
                             deps.push(of(Phase::Names));
                             deps.extend(chained[at].and_then(|it| codegen_of(it as usize)));
+                            if is_wide[at] && phases.contains(&Phase::Bodies) {
+                                deps.push(of(Phase::Bodies));
+                            }
                         }
                         Phase::Link => deps.extend([of(Phase::Bodies), of(Phase::Codegen)]),
                         Phase::Store => deps.push(NodeId(base + index as u32 - 1)),

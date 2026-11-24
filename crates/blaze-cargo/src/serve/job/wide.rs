@@ -20,6 +20,15 @@
 //! of the chain never closes a cycle, and the order is near the order the units come ready in.
 //! Under keep-going a failed codegen leaves the wide codegens chained after it skipped, as it
 //! does its own link; their checks still run.
+//!
+//! A wide unit's codegen also waits for its own check ([`Phase::Bodies`]), which otherwise
+//! runs beside it: the two solve and lower the same bodies, each with a working set of its
+//! own, and fifteen's cold build was killed at 84 GiB as fifteen-core's check and codegen took
+//! the footprint from 71 to 88 GiB in 30 s with nothing else running (bcold72). The check's
+//! answers stay in the crate's arena for the codegen after it, and a check that fails open
+//! leaves the codegen to run as before.
+//!
+//! [`Phase::Bodies`]: crate::serve::work::Phase::Bodies
 
 #![forbid(unsafe_code)]
 
@@ -50,10 +59,18 @@ pub(crate) fn at_once(env: &[(String, String)]) -> Result<Option<usize>, String>
     }
 }
 
-/// For each unit of `deps` (each unit's dependencies, by index), the unit whose codegen its
-/// codegen waits for: `None` for one that is not wide, that has no codegen in the build
-/// (`codegen` false), or that is among the first `at_once` of the chain.
-pub(crate) fn chains(deps: &[Vec<usize>], codegen: &[bool], at_once: usize) -> Vec<Option<u32>> {
+/// What the wide units' codegens wait for ([`chains`]), by unit.
+pub(crate) struct Chains {
+    /// The unit whose codegen a unit's codegen waits for: `None` for one that is not wide,
+    /// that has no codegen in the build, or that is among the first `at_once` of the chain.
+    pub(crate) after: Vec<Option<u32>>,
+    /// Whether a unit with a codegen in the build is wide, so its codegen waits for its check.
+    pub(crate) wide: Vec<bool>,
+}
+
+/// The chains of the wide units of `deps` (each unit's dependencies, by index) of which
+/// `codegen` says which have a codegen in the build, `at_once` of them running at once.
+pub(crate) fn chains(deps: &[Vec<usize>], codegen: &[bool], at_once: usize) -> Chains {
     assert_eq!(deps.len(), codegen.len(), "a codegen flag a unit");
     assert!(at_once > 0, "at least one wide codegen at once");
     let units = deps.len();
@@ -95,16 +112,20 @@ pub(crate) fn chains(deps: &[Vec<usize>], codegen: &[bool], at_once: usize) -> V
         .collect(); // alloc: once per build, a count a unit
     let widest = counts.iter().copied().max().unwrap_or(0);
     let mut chained = vec![None; units]; // alloc: once per build, a link a unit
+    let mut is_wide = vec![false; units]; // alloc: once per build, a flag a unit
     if widest < WIDE_LEAST {
-        return chained;
+        return Chains { after: chained, wide: is_wide };
     }
     let mut wide: Vec<usize> =
         (0..units).filter(|&at| codegen[at] && counts[at] >= widest.div_ceil(2)).collect(); // alloc: once per build, the wide units
     wide.sort_by_key(|&at| (depth[at], at));
+    for &at in &wide {
+        is_wide[at] = true;
+    }
     for (place, &at) in wide.iter().enumerate().skip(at_once) {
         chained[at] = Some(u32::try_from(wide[place - at_once]).expect("under 2^32 units"));
     }
-    chained
+    Chains { after: chained, wide: is_wide }
 }
 
 #[cfg(test)]
@@ -127,7 +148,7 @@ mod tests {
         let leaves = 300;
         let deps = build(leaves);
         let codegen = vec![true; deps.len()];
-        let one = chains(&deps, &codegen, 1);
+        let one = chains(&deps, &codegen, 1).after;
         // The leaves from the 151st on have half of the widest's 302 below them: wide, and
         // each is deeper than the one before.
         assert_eq!(one[..151], vec![None; 151][..]);
@@ -138,7 +159,7 @@ mod tests {
         assert_eq!(one[leaves], Some(leaves as u32 - 1));
         assert_eq!(one[leaves + 1], Some(leaves as u32));
         assert_eq!(one[leaves + 2], Some(leaves as u32 + 1));
-        let two = chains(&deps, &codegen, 2);
+        let two = chains(&deps, &codegen, 2).after;
         assert_eq!(two[151], None);
         assert_eq!(two[152], None);
         assert_eq!(two[153], Some(151));
@@ -151,11 +172,13 @@ mod tests {
         let deps = build(300);
         let mut codegen = vec![true; deps.len()];
         codegen[300] = false;
-        let chained = chains(&deps, &codegen, 1);
+        let Chains { after: chained, wide } = chains(&deps, &codegen, 1);
+        assert!(!wide[300] && wide[301] && wide[302] && wide[151] && !wide[150]);
         assert_eq!(chained[300], None);
         assert_eq!(chained[301], Some(299), "the wide unit with no codegen is no link");
         let small = build(100);
-        assert!(chains(&small, &vec![true; small.len()], 1).iter().all(Option::is_none));
+        let small = chains(&small, &vec![true; small.len()], 1);
+        assert!(small.after.iter().all(Option::is_none) && small.wide.iter().all(|it| !it));
     }
 
     #[test]
