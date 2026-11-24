@@ -8483,7 +8483,7 @@ impl<S: Steps> Jobs<S> {
                 }
                 if !wide.is_empty() {
                     crate::serve::said::logged!(INFO,
-                        "blaze serve: wide units' codegens wait for each other, {at_once} at once: {wide}",
+                        "blaze serve: wide units' checks and codegens one after another, {at_once} at once: {wide}",
                     );
                 }
                 chains
@@ -8573,12 +8573,17 @@ impl<S: Steps> Jobs<S> {
                     deps.clear();
                     match phase {
                         Phase::Names => {}
-                        Phase::Bodies => deps.push(of(Phase::Names)),
-                        Phase::Codegen => {
+                        // A wide unit's check waits for the codegen of the wide unit before
+                        // it in the chain, and its codegen for its check ([`wide`]).
+                        Phase::Bodies => {
                             deps.push(of(Phase::Names));
                             deps.extend(chained[at].and_then(|it| codegen_of(it as usize)));
-                            if is_wide[at] && phases.contains(&Phase::Bodies) {
-                                deps.push(of(Phase::Bodies));
+                        }
+                        Phase::Codegen => {
+                            deps.push(of(Phase::Names));
+                            match is_wide[at] && phases.contains(&Phase::Bodies) {
+                                true => deps.push(of(Phase::Bodies)),
+                                false => deps.extend(chained[at].and_then(|it| codegen_of(it as usize))),
                             }
                         }
                         Phase::Link => deps.extend([of(Phase::Bodies), of(Phase::Codegen)]),

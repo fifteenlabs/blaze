@@ -21,12 +21,15 @@
 //! Under keep-going a failed codegen leaves the wide codegens chained after it skipped, as it
 //! does its own link; their checks still run.
 //!
-//! A wide unit's codegen also waits for its own check ([`Phase::Bodies`]), which otherwise
-//! runs beside it: the two solve and lower the same bodies, each with a working set of its
-//! own, and fifteen's cold build was killed at 84 GiB as fifteen-core's check and codegen took
-//! the footprint from 71 to 88 GiB in 30 s with nothing else running (bcold72). The check's
-//! answers stay in the crate's arena for the codegen after it, and a check that fails open
-//! leaves the codegen to run as before.
+//! A wide unit's check ([`Phase::Bodies`]) is in the chain too: its check waits for the
+//! codegen of the wide unit before it, and its codegen for its own check, which otherwise runs
+//! beside it. The two solve and lower the same bodies, each with a working set of its own, and
+//! a wide unit's check is as heavy as its codegen: fifteen's cold build was killed at 84 GiB as
+//! fifteen-core's check and codegen took the footprint from 71 to 88 GiB in 30 s with nothing
+//! else running (bcold72), and, with codegen after the check but checks free, as fifteen-core's
+//! check ran beside the other wide units' (bcold73, 69 -> 88 GiB in 45 s). The check's answers
+//! stay in the crate's arena for the codegen after it, and a check that fails open leaves the
+//! codegen to run; a codegen that fails leaves the checks chained after it skipped.
 //!
 //! [`Phase::Bodies`]: crate::serve::work::Phase::Bodies
 
