@@ -4557,6 +4557,72 @@ fn a_finished_dependency_is_served_from_the_image_written_mid_build_and_lets_go_
     });
 }
 
+/// A served crate whose arena regrew (its bodies lowered again in it, as a later unit's
+/// codegen of its generics asks) is renewed (`unit::renew_served`, what a swap past three
+/// quarters of the memory does to served crates that regrew, `unit::Swap::regrown`): its arena
+/// goes back to what its image holds, it stays served, and its dependent's inference and MIR
+/// are those of a database that never served it. Without the renewal the regrown bodies stay
+/// in its arena.
+#[test]
+fn a_served_dependency_whose_arena_regrew_is_renewed_and_lets_go_of_what_it_regrew() {
+    use blaze_memo::Id as _;
+    let mut sim = blaze_core::sim::Sim::new(7, blaze_core::sim::Faults::default());
+    let store = super::deps::tests::opened(&mut sim);
+    super::deps::tests::as_task(&mut sim, || {
+        let reader = store.reader();
+        let macros = super::deps::tests::no_macros();
+        let build = super::deps::front_end().unwrap();
+        let mode = hir_def::deps::Mode::Serve;
+        let dep_lib = finished_dep();
+        let mut lowered = finished_front(FINISHED_APP, &dep_lib);
+        let mut session = super::deps::session(&lowered, &reader, &stores_of(&reader), &macros, &[]).unwrap();
+        let crates = [lowered.krate(0).unwrap(), lowered.krate(1).unwrap()];
+        let dep_key = crates[1].key(lowered.db());
+        let served = super::deps::images(&mut lowered, &crates, build, &mut session, mode).unwrap().unwrap();
+        let kept = super::deps::Kept { served, mode };
+        ask_bodies_of(&lowered, 1);
+        let stored = super::deps::store_finished(&lowered, &kept, &mut session, &[dep_key]).unwrap();
+        assert_eq!(&stored.written[..], &[dep_key], "refused: {:?}", stored.refused);
+        let crates = [lowered.krate(0).unwrap(), lowered.krate(1).unwrap()];
+        let again = super::deps::images(&mut lowered, &crates, build, &mut session, mode).unwrap().unwrap();
+        assert_eq!(again.hits, [dep_key]);
+        let served_bytes = arena_bytes(&lowered, 1);
+
+        // A later unit asks `dep`'s bodies again: lowered in the served crate's arena.
+        let bodies = ask_bodies_of(&lowered, 1);
+        assert!(bodies >= 2000, "{bodies} bodies");
+        let regrown_bytes = arena_bytes(&lowered, 1);
+        assert!(regrown_bytes > 8 * served_bytes, "regrown {regrown_bytes} B, served {served_bytes} B");
+
+        super::renew_served(&mut lowered, &[dep_key], 1);
+        let dep = lowered.krate(1).unwrap();
+        assert!(hir_def::deps::is_served(lowered.db(), dep), "a renewed crate stays served");
+        assert_eq!(dep.key(lowered.db()), dep_key);
+        let renewed_bytes =
+            blaze_memo::Database::memo(lowered.db()).held_in(dep.gid().arena()).unwrap_or(0);
+        assert!(
+            renewed_bytes <= served_bytes,
+            "renewed, `dep`'s arena holds {renewed_bytes} B, served it held {served_bytes} B, regrown {regrown_bytes} B"
+        );
+
+        // Its dependent checked over the renewed crate, against a database that never served it.
+        assert_eq!(ask_bodies_steps(&lowered), 1, "`app` has one body");
+        let after_bytes = arena_bytes(&lowered, 1);
+        eprintln!("dep arena: served {served_bytes} B, regrown {regrown_bytes} B, renewed {renewed_bytes} B, after app's check {after_bytes} B");
+        assert!(
+            after_bytes <= served_bytes + ARENA_FIRST_BLOCKS && after_bytes * 4 < regrown_bytes,
+            "after `app`'s check the renewed `dep` holds {after_bytes} B: served {served_bytes} B, regrown {regrown_bytes} B"
+        );
+        let steps = steps_of(&lowered, "caller");
+        assert!(steps.iter().all(Option::is_some), "`caller` is inferred and lowered: {steps:?}");
+        let fresh = finished_front(FINISHED_APP, &dep_lib);
+        let _fresh = super::deps::session(&fresh, &reader, &stores_of(&reader), &macros, &[]).unwrap();
+        ask_bodies_steps(&fresh);
+        assert_eq!(steps, steps_of(&fresh, "caller"), "`caller` over the renewed `dep` is `caller` over the lowered one");
+        drop((session, lowered));
+    });
+}
+
 /// A swap pays once the finished crates' arenas reach the floor and either outweigh every other
 /// arena or the daemon holds half its memory: bcold58's census at 15.5 GiB of arenas had 5.3
 /// GiB finished against 7.6 GiB still compiling, so the first rule alone never asked a second
@@ -4574,4 +4640,12 @@ fn a_daemon_past_half_its_memory_serves_its_finished_dependencies_whatever_the_c
     assert!(!super::Swap::pays(floor, 3 * GIB, all, 80 << 30, memory), "below the floor");
     assert!(super::Swap::pays(floor, 6 * GIB, 11 * GIB, 0, memory), "more than every other arena");
     assert!(super::Swap::pays(0, 0, all, 0, memory), "a floor of 0 swaps each crate");
+    // Served crates that regrew are renewed past three quarters of the memory, with or beside
+    // finished ones (bcold66: 13.9 GiB of served arenas at 513 units left, 0.4 finished).
+    assert!(super::Swap::renews(floor, GIB / 2, 11 * GIB, 64 << 30, memory), "regrown past three quarters");
+    assert!(super::Swap::renews(floor, GIB, GIB, 63 << 30, memory), "finished and regrown reach half the floor");
+    assert!(!super::Swap::renews(floor, GIB / 2, 11 * GIB, 60 << 30, memory), "under three quarters of the memory");
+    assert!(!super::Swap::renews(floor, GIB / 2, GIB, 70 << 30, memory), "under half the floor");
+    assert!(!super::Swap::renews(floor, 5 * GIB, 0, 70 << 30, memory), "nothing regrew");
+    assert!(!super::Swap::renews(0, 0, 11 * GIB, 70 << 30, memory), "a floor of 0 renews nothing");
 }
