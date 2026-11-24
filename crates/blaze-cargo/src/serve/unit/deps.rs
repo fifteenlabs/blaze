@@ -788,13 +788,7 @@ pub(crate) fn store_finished(
     }
     // What this store asked is what the serve reads before the loop puts it: no other task
     // asks while the front end is exclusive.
-    let made = images.made.pin();
-    for key in images.puts.by_key.pin().keys() {
-        if !before.contains(key) {
-            made.insert(*key, ());
-        }
-    }
-    drop(made);
+    images.keep_made(&before);
     images.entries_asked_read.store(true, std::sync::atomic::Ordering::Release);
     for (key, why) in &stored.refused {
         session.refused.insert(*key, why.to_string());
@@ -1680,12 +1674,18 @@ struct Images {
     /// from `puts`: an entry is kept by whichever query made it, during a serve or a build's
     /// tasks, and every task asks into it at once.
     entries: Asked,
-    /// The keys of `puts` that a mid-build store of finished crates made ([`store_finished`]):
-    /// their images, def map pages, read-filing slots, impl tables and kept roots, which the
-    /// serve right after it reads before the loop has put them ([`Images::made`]). Only these:
-    /// the goal and item stores' flushes place shapes against what they placed themselves and
-    /// never see an ask of another flush (`goal_store::slots`).
-    made: SharedByHash<ContentId, ()>,
+    /// The values a mid-build store of finished crates made ([`store_finished`]): their
+    /// images, def map pages, read-filing slots, impl tables and kept roots, moved out of
+    /// `puts` into the one aligned copy that the serve right after it reads before the loop
+    /// has put them ([`Images::made`]) and that the build's end puts ([`Images::take_puts`]).
+    /// Only these: the goal and item stores' flushes place shapes against what they placed
+    /// themselves and never see an ask of another flush (`goal_store::slots`).
+    ///
+    /// One copy: until 2026-11-24 the bytes stayed in `puts` for the build's end and every read
+    /// of one made an aligned copy of its own, so each image a swap wrote was held twice for
+    /// the rest of the build (bcold60: 2.23 GiB written, 2.33 GiB of copies served, 8,115
+    /// units in).
+    made: SharedByHash<ContentId, ImageBuf>,
     /// Whether a get of an entry reads `entries` first: set by the first mid-build store of
     /// finished crates, whose served crates read their items' entries from what was asked.
     entries_asked_read: std::sync::atomic::AtomicBool,
@@ -1851,16 +1851,29 @@ impl Images {
     }
 
     /// The value a mid-build store of finished crates asked under `key` ([`Images::made`]),
-    /// not taken yet, as one aligned copy a database holds (an image's parts are read in place
-    /// at `ALIGN`): what [`ImageStore::get`] and [`ImageStore::pages`] find before the loop has
-    /// put it. `None` for any other key, and for one the build's end took (the store has it
-    /// then, or the loop is putting it: a serve that misses it resolves the crate again).
+    /// not taken yet, as the one aligned copy every database that reads it shares (an image's
+    /// parts are read in place at `ALIGN`): what [`ImageStore::get`] and [`ImageStore::pages`]
+    /// find before the loop has put it. `None` for any other key, and for one the build's end
+    /// took (the store has it then, or the loop is putting it: a serve that misses it resolves
+    /// the crate again).
     fn made(&self, key: &ContentId) -> Option<ImageBuf> {
-        if !self.made.pin().contains_key(key) {
-            return None;
+        self.made.pin().get(key).cloned()
+    }
+
+    /// Moves each value asked into `puts` since `before` was listed into `made`, as one
+    /// aligned copy: what a mid-build store of finished crates made ([`store_finished`]).
+    fn keep_made(&self, before: &HashSet<ContentId, Global>) {
+        let asked = self.puts.by_key.pin();
+        let made = self.made.pin();
+        // alloc: once per mid-build store, a key per value it made
+        let keys: Vec<ContentId> = asked.keys().filter(|key| !before.contains(*key)).copied().collect();
+        for key in keys {
+            let Some((_, bytes)) = asked.remove(&key) else { continue };
+            // alloc: the aligned copy of a record a mid-build store made, its one copy until
+            // the build's end puts it
+            let held = Arc::new(InStore::Copied(blaze_format::Aligned::copy_from(bytes))) as ImageBuf;
+            made.insert(key, held);
         }
-        // alloc: an aligned copy of a crate's record, once per record a mid-build serve reads
-        self.puts.with(key, |bytes| Arc::new(InStore::Copied(blaze_format::Aligned::copy_from(bytes))) as ImageBuf)
     }
 
     /// The keys asked into `puts` since the last take.
@@ -1872,9 +1885,24 @@ impl Images {
         keys
     }
 
-    /// What it was asked to keep since the last take, sorted by key ([`Asked::take`]).
+    /// What it was asked to keep since the last take, and what a mid-build store made
+    /// ([`Images::made`]), sorted by key ([`Asked::take`]: every put is asked in no set).
     fn take_puts(&self) -> Vec<Put> {
-        self.puts.take()
+        let mut puts = self.puts.take();
+        let made = self.made.pin();
+        // alloc: once a take, a key per value a mid-build store made
+        let mut keys: Vec<ContentId> = made.keys().copied().collect();
+        if keys.is_empty() {
+            return puts;
+        }
+        keys.sort_unstable();
+        for key in keys {
+            let Some(held) = made.remove(&key) else { continue };
+            // alloc: the value's bytes, until the loop writes them
+            puts.push(Put { key: Key(key), kind: Kind::Query, bytes: held.bytes().to_vec() });
+        }
+        puts.sort_unstable_by_key(|put| put.key.0);
+        puts
     }
 
     /// The per-item entries it was asked to keep since the last take, sorted by set and key
@@ -1894,6 +1922,12 @@ impl Images {
     fn ask(&self, into: &Asked, set: ContentId, key: ContentId, value: std::borrow::Cow<'_, [u8]>) -> Result<(), Unkept> {
         if self.held(key, &value)? {
             return Ok(());
+        }
+        // A value a mid-build store made is kept in `made` until the build's end puts it.
+        if std::ptr::eq(into, &self.puts)
+            && let Some(made) = self.made.pin().get(&key)
+        {
+            return same(key, made.bytes(), &value);
         }
         into.ask_in(set, key, value)
     }

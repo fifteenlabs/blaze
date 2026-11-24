@@ -131,6 +131,42 @@ fn an_image_is_put_once_for_the_loop_and_other_bytes_under_its_key_are_an_error(
     assert!(images.take_puts().is_empty());
 }
 
+/// What a mid-build store of finished crates made is held once: moved out of the puts into one
+/// aligned copy, which every read of it shares and the build's end puts, sorted with the rest;
+/// asked again, the same bytes are nothing new and other bytes the error naming the key.
+#[test]
+fn a_value_a_mid_build_store_made_is_held_once_and_put_at_the_builds_end() {
+    let mut sim = Sim::new(1, Faults::default());
+    let store = opened(&mut sim);
+    let reader = store.reader();
+    let images = Images::new(reader.clone(), stores_of(&reader), no_macros());
+    as_task(&mut sim, || images.put(key(1), b"asked before".to_vec()).unwrap());
+    let before = images.asked_keys();
+    as_task(&mut sim, || {
+        images.put(key(2), b"image two".to_vec()).unwrap();
+        images.put(key(3), b"image three".to_vec()).unwrap();
+    });
+    images.keep_made(&before);
+    as_task(&mut sim, || {
+        let first = images.get(&key(2)).unwrap().expect("made mid-build");
+        let again = images.get(&key(2)).unwrap().expect("made mid-build");
+        assert_eq!(first.bytes(), b"image two");
+        assert!(Arc::ptr_eq(&first, &again), "every read shares the one copy");
+        assert!(images.get(&key(1)).unwrap().is_none(), "asked before the store: not made by it");
+        assert!(images.puts.with(&key(2), |_| ()).is_none(), "moved out of the puts");
+        images.put(key(2), b"image two".to_vec()).unwrap();
+        assert!(images.put(key(3), b"changed".to_vec()).unwrap_err().contains("two values"));
+    });
+    let puts = images.take_puts();
+    let mut keys = [key(1), key(2), key(3)];
+    keys.sort_unstable();
+    assert_eq!(puts.iter().map(|it| it.key.0).collect::<Vec<_>>(), keys, "each once, by key");
+    let bytes = |n: u8| &puts.iter().find(|it| it.key.0 == key(n)).unwrap().bytes;
+    assert_eq!(bytes(3), b"image three");
+    assert!(images.take_puts().is_empty());
+    as_task(&mut sim, || assert!(images.get(&key(2)).unwrap().is_none(), "taken: the loop puts it"));
+}
+
 /// The invariant: values asked at once from many threads (a build's tasks resolving files and
 /// reading macro definitions) are each taken once, under their own key, with the bytes asked,
 /// sorted by key whatever order the threads asked in; two asks of one key with other bytes are
@@ -543,7 +579,5 @@ fn a_first_build_notes_its_steps_alone() {
 /// (`Images::made`): the finished crates' images, def map pages, read-filing slots, impl tables
 /// and kept roots, as the serve after them reads them.
 pub(crate) fn made_bytes(session: &super::Session) -> usize {
-    let images = &*session.images;
-    let made = images.made.pin();
-    images.puts.by_key.pin().iter().filter(|(key, _)| made.contains_key(*key)).map(|(_, (_, bytes))| bytes.len()).sum()
+    session.images.made.pin().values().map(|held| held.bytes().len()).sum()
 }
