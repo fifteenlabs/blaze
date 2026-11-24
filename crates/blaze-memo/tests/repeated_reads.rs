@@ -427,3 +427,35 @@ fn recorded_pieces_that_ask_one_wide_entry_share_its_flat_list() {
     assert_eq!(rows.len(), (WIDE + PIECES_KEPT) as usize, "an entry given every piece lists each row once");
     PIECES.set(Vec::new());
 }
+
+/// 2,000 recorded pieces that each ask an entry of their own (the first to ask it, so the piece
+/// takes its rows rather than a shared list of it), each of which asks one wide entry whose
+/// flat list another piece already had made: a piece names that list, and does not copy its
+/// 1,000 rows (2,000 x 72 KB, 144 MB; copied, the goals' nodes held 19.8 M rows of made lists
+/// in fifteen's slackdb --tests, s65). Each piece still lists every row once.
+#[test]
+fn a_piece_names_a_made_flat_list_its_own_entries_reach() {
+    let _alone = alone();
+    const PIECES_KEPT: u32 = 2_000;
+    let db = db();
+    // Two pieces ask `wide`: the second has its flat list made, shared.
+    for _ in 0..2 {
+        record_node(db.memo(), || _ = wide(&db, 0)).expect("the recorder is on");
+    }
+    let (bytes, kept) = grown(|| {
+        (0..PIECES_KEPT)
+            .map(|at| {
+                record_node(db.memo(), || _ = through_wide(&db, 100 + at)).expect("the recorder is on").1
+            })
+            .collect::<Vec<Recorded>>()
+    });
+    let most = 6 << 20;
+    assert!(
+        bytes <= most,
+        "{bytes} bytes of heap for {PIECES_KEPT} kept pieces whose own entries reach a made list of {WIDE} rows: at most {most}"
+    );
+    let rows = kept[7].flat(db.memo());
+    let mut expected: Vec<Read> = (0..WIDE).map(|n| Read::from(fact(n))).collect();
+    expected.sort_unstable();
+    assert_eq!(rows, expected, "a piece lists every fact its entry reaches, once");
+}

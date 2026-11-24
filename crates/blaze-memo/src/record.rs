@@ -302,7 +302,7 @@ impl Recorded {
     /// list (what it read itself and through the entries it asked), kept compact, and its
     /// children named.
     fn new(memo: &Memo, taken: task::Taken) -> Recorded {
-        let children = taken.nodes;
+        let mut children = taken.nodes;
         let named = |out: &mut dyn fmt::Write| {
             let _ = out.write_str("a piece of work recorded by `blaze_memo::record`");
         };
@@ -335,9 +335,14 @@ impl Recorded {
                 entries.push(shared);
             }
         }
-        let rows = flatten_in(memo, rows, &copied, &[], &named);
+        // What the copied entries' walk reaches that other lists keep already (a made flat list,
+        // a recorded piece) is named, not copied.
+        let naming = Naming { entries: &mut entries, children: &mut children };
+        let rows = flatten_in(memo, rows, &copied, &[], &named, Some(naming));
         entries.sort_unstable_by_key(|it| std::sync::Arc::as_ptr(&it.0));
         entries.dedup_by_key(|it| std::sync::Arc::as_ptr(&it.0));
+        children.sort_unstable_by_key(Recorded::node);
+        children.dedup_by_key(|it| it.node());
         let untracked = rows.iter().any(|read| read.is_untracked())
             || entries.iter().any(|it| it.untracked)
             || children.iter().any(Recorded::is_untracked);
@@ -387,9 +392,16 @@ impl Recorded {
         // repeat each other's rows, and gathered whole first, one goal's offer took 92 MiB
         // blocks and the heap 2 GiB in the 20 s before fifteen's cold build was killed at
         // 84 GiB (bcold46).
-        flatten_in(memo, Vec::new_in(alloc), &[], std::slice::from_ref(self), &|out: &mut dyn fmt::Write| {
-            let _ = out.write_str("a piece of work recorded by `blaze_memo::record`");
-        })
+        flatten_in(
+            memo,
+            Vec::new_in(alloc),
+            &[],
+            std::slice::from_ref(self),
+            &|out: &mut dyn fmt::Write| {
+                let _ = out.write_str("a piece of work recorded by `blaze_memo::record`");
+            },
+            None,
+        )
     }
 
     /// Calls `each` with it and every node below it, each once.
@@ -848,7 +860,7 @@ impl Lists {
         }
         let mut rows = Vec::new_in(Global);
         rows.extend(self.direct());
-        let rows = flatten_in(memo, rows, self.callees(), self.nodes(), named);
+        let rows = flatten_in(memo, rows, self.callees(), self.nodes(), named, None);
         let flat = std::sync::Arc::new(Flat::of(rows));
         let raw = std::sync::Arc::into_raw(flat.clone()).cast_mut();
         let published = loop {
@@ -924,12 +936,24 @@ fn name_entry(head: &Head, out: &mut dyn fmt::Write) {
 /// Below this many rows a flat list in the making is left as gathered until its end.
 const FLAT_COMPACT_FROM: usize = 1 << 12;
 
+/// Where a recorded piece's walk of the entries it copies ([`Recorded::new`]) names what other
+/// lists keep already, rather than copying their rows: an entry's made flat list (of more than
+/// [`INLINE_MOST`] rows) among the piece's entries, a recorded piece among its children. Its
+/// flat list is the same: theirs are in it either way. Copied, a goal's node took in the
+/// whole flat lists of entries other goals had made (19.8 M rows of 104 M in fifteen's slackdb
+/// --tests, s65), each again in every goal whose copied entries reached it.
+struct Naming<'a> {
+    entries: &'a mut Vec<SharedFlat, Global>,
+    children: &'a mut Vec<Recorded, Global>,
+}
+
 fn flatten_in<A: Allocator>(
     memo: &Memo,
     mut rows: Vec<Read, A>,
     callees: &[*const Head],
     nodes: &[Recorded],
     named: &dyn Fn(&mut dyn fmt::Write),
+    mut naming: Option<Naming<'_>>,
 ) -> Vec<Read, A> {
     // The recorded pieces reached, from `nodes` and the entries' lists: their rows are added
     // once each, after the walk.
@@ -956,14 +980,24 @@ fn flatten_in<A: Allocator>(
                 continue;
             }
             // SAFETY: a callee outlives every entry and run that names it ([`Lists`]).
-            let Some(lists) = (unsafe { &*at }).lists() else { continue };
+            let head = unsafe { &*at };
+            let Some(lists) = head.lists() else { continue };
             if let Some(made) = lists.made() {
-                rows.extend(made.rows());
+                match naming.as_mut() {
+                    Some(naming) if made.rows().len() > INLINE_MOST => {
+                        let entry = |out: &mut dyn fmt::Write| name_entry(head, out);
+                        naming.entries.push(lists.shared(memo, &entry));
+                    }
+                    _ => rows.extend(made.rows()),
+                }
                 continue;
             }
             rows.extend(lists.direct());
             todo.extend_from_slice(lists.callees());
-            pieces.extend_from_slice(lists.nodes());
+            match naming.as_mut() {
+                Some(naming) => naming.children.extend_from_slice(lists.nodes()),
+                None => pieces.extend_from_slice(lists.nodes()),
+            }
         }
     }
     let mut compact_at = rows.len().max(FLAT_COMPACT_FROM) * 2;
