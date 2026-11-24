@@ -718,7 +718,9 @@ pub(crate) fn pass_on(memo: &Memo, arena: crate::ArenaId, head: &Head) {
     } else if memo.plant() == Plant::AskCopiesFlatList {
         // The eager lists this replaced: the callee's whole flat list copied into the asker.
         let flat = crate::record::flat_of(memo, head);
-        run.reads.borrow_mut().extend(flat);
+        // alloc: a planted fault's copy, in tests only
+        let rows: Vec<crate::Read> = flat.iter().collect();
+        run.reads.borrow_mut().extend(&rows);
         crate::counts::rows_replayed(flat.len());
         return;
     } else {

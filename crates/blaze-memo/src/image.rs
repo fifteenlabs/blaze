@@ -538,9 +538,9 @@ pub(crate) fn file<K, V>(
         let record_key = entry_key(memo, image.tool(), kind, key, imaged);
         let mut facts = Vec::with_capacity_in(reads.len(), Global);
         for read in reads {
-            facts.push(match *read {
+            facts.push(match read {
                 Read::Input { fact, .. } => fact,
-                Read::Query { kind: of, key: at } => image.query_fact(memo, *read).unwrap_or_else(|| {
+                Read::Query { kind: of, key: at } => image.query_fact(memo, read).unwrap_or_else(|| {
                     panic!(
                         "{} read boundary {of:?} ({at:?}), which the lent image translates to no \
                          stable fact (`Image::query_fact`): its record could not be checked",

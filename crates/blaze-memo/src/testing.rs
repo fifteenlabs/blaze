@@ -178,6 +178,6 @@ pub fn flat_reads_behind<A: Allocator>(memo: &crate::Memo, row: crate::Read, all
         return None;
     }
     let mut out = Vec::new_in(alloc);
-    out.extend_from_slice(crate::record::flat_of(memo, head));
+    out.extend(crate::record::flat_of(memo, head));
     Some(out)
 }

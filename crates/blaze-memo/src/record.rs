@@ -329,8 +329,8 @@ impl Recorded {
                 continue;
             }
             let shared = lists.shared(memo, &named);
-            if shared.rows.len() <= INLINE_MOST {
-                rows.extend_from_slice(&shared.rows);
+            if shared.rows().len() <= INLINE_MOST {
+                rows.extend(shared.rows());
             } else {
                 entries.push(shared);
             }
@@ -546,7 +546,7 @@ pub fn record_readers<T>(memo: &Memo, work: impl FnOnce() -> T) -> Result<(T, Re
     // The pieces recorded inside the work keep their rows flat: they are the work's.
     each_node_of(&taken.nodes, |node| {
         rows.extend(node.rows().map(|read| (read, Reader::Work)));
-        rows.extend(node.entries().iter().flat_map(|it| it.rows().iter().map(|read| (*read, Reader::Work))));
+        rows.extend(node.entries().iter().flat_map(|it| it.rows().map(|read| (read, Reader::Work))));
     });
     // As in `record_node`: an outer run read what this work read.
     task::give_recorded(&Recorded::new(memo, taken));
@@ -566,7 +566,7 @@ pub fn record_readers<T>(memo: &Memo, work: impl FnOnce() -> T) -> Result<(T, Re
         rows.extend(lists.direct().map(|read| (read, reader)));
         each_node_of(lists.nodes(), |node| {
             rows.extend(node.rows().map(|read| (read, reader)));
-            rows.extend(node.entries().iter().flat_map(|it| it.rows().iter().map(|read| (*read, reader))));
+            rows.extend(node.entries().iter().flat_map(|it| it.rows().map(|read| (read, reader))));
         });
         todo.extend(lists.callees().iter().map(|callee| (*callee, at)));
     }
@@ -630,11 +630,65 @@ impl Boundary {
 }
 
 /// A made flat list: on the global heap, shared by the entry's lists and by every recorded
-/// piece that asked the entry ([`Node::entries`]), so it lives while any of them does.
+/// piece that asked the entry ([`Node::entries`]), so it lives while any of them does. Its
+/// rows as a [`Node`] keeps its own: the input rows, then the boundary rows as kind and key
+/// (16 bytes a row, not a [`Read`]'s 72), which are most of a flat list's.
 pub(crate) struct Flat {
-    rows: Box<[Read], Global>,
+    inputs: Box<[Read], Global>,
+    boundaries: Box<[Boundary], Global>,
     /// Whether any row is an untracked read.
     untracked: bool,
+}
+
+impl Flat {
+    /// Sorted, deduplicated `rows` as a flat list keeps them.
+    fn of(rows: Vec<Read, Global>) -> Flat {
+        let untracked = rows.iter().any(|read| read.is_untracked());
+        let split = rows.partition_point(|read| matches!(read, Read::Input { .. }));
+        // alloc: the list's boundary rows, kept as long as it is
+        let boundaries: Vec<Boundary, Global> = rows[split..]
+            .iter()
+            .map(|read| match *read {
+                Read::Query { kind, key } => Boundary { kind, key },
+                Read::Input { .. } => unreachable!("a flat list is sorted: its input rows come first"),
+            })
+            .collect();
+        let mut inputs = rows;
+        inputs.truncate(split);
+        Flat { inputs: inputs.into_boxed_slice(), boundaries: boundaries.into_boxed_slice(), untracked }
+    }
+
+    /// Its rows, sorted: the input rows, then the boundary rows.
+    pub(crate) fn rows(&self) -> FlatRows<'_> {
+        FlatRows { inputs: &self.inputs, boundaries: &self.boundaries }
+    }
+}
+
+/// A flat list's rows ([`Lists::flat`], [`flat_of`]): the input rows, then the boundary rows,
+/// sorted and deduplicated.
+#[derive(Clone, Copy)]
+pub(crate) struct FlatRows<'a> {
+    inputs: &'a [Read],
+    boundaries: &'a [Boundary],
+}
+
+impl<'a> FlatRows<'a> {
+    pub(crate) fn len(self) -> usize {
+        self.inputs.len() + self.boundaries.len()
+    }
+
+    pub(crate) fn iter(self) -> Direct<'a> {
+        Direct { inputs: self.inputs.iter(), boundaries: self.boundaries.iter() }
+    }
+}
+
+impl<'a> IntoIterator for FlatRows<'a> {
+    type Item = Read;
+    type IntoIter = Direct<'a>;
+
+    fn into_iter(self) -> Direct<'a> {
+        self.iter()
+    }
 }
 
 /// What [`Lists::flat`] holds while no flat list is made and a recorded piece asked the entry:
@@ -654,8 +708,8 @@ impl std::ops::Deref for SharedFlat {
 }
 
 impl SharedFlat {
-    pub(crate) fn rows(&self) -> &[Read] {
-        &self.0.rows
+    pub(crate) fn rows(&self) -> Direct<'_> {
+        self.0.rows().iter()
     }
 
     fn address(&self) -> *const Flat {
@@ -764,15 +818,15 @@ impl Lists {
     /// # Panics
     ///
     /// Where the rows hold one fact with two digests: two snapshots' reads mixed.
-    pub(crate) fn flat(&self, memo: &Memo, named: &dyn Fn(&mut dyn fmt::Write)) -> &[Read] {
+    pub(crate) fn flat(&self, memo: &Memo, named: &dyn Fn(&mut dyn fmt::Write)) -> FlatRows<'_> {
         if let Some(made) = self.made() {
-            return &made.rows;
+            return made.rows();
         }
         if self.callees().is_empty() && self.boundaries().is_empty() && self.nodes().is_empty() {
-            return self.inputs();
+            return FlatRows { inputs: self.inputs(), boundaries: &[] };
         }
         self.shared(memo, named);
-        &self.made().expect("`shared` publishes the flat list").rows
+        self.made().expect("`shared` publishes the flat list").rows()
     }
 
     /// The flat list ([`Lists::flat`]) as a handle that keeps it: made at the first ask and
@@ -795,8 +849,7 @@ impl Lists {
         let mut rows = Vec::new_in(Global);
         rows.extend(self.direct());
         let rows = flatten_in(memo, rows, self.callees(), self.nodes(), named);
-        let untracked = rows.iter().any(|read| read.is_untracked());
-        let flat = std::sync::Arc::new(Flat { rows: rows.into_boxed_slice(), untracked });
+        let flat = std::sync::Arc::new(Flat::of(rows));
         let raw = std::sync::Arc::into_raw(flat.clone()).cast_mut();
         let published = loop {
             match self.flat.compare_exchange(seen, raw, Atomic::AcqRel, Atomic::Acquire) {
@@ -827,7 +880,7 @@ impl Lists {
 }
 
 /// [`Lists::direct`]'s iterator.
-struct Direct<'a> {
+pub(crate) struct Direct<'a> {
     inputs: std::slice::Iter<'a, Read>,
     boundaries: std::slice::Iter<'a, Boundary>,
 }
@@ -848,8 +901,8 @@ impl Iterator for Direct<'_> {
 impl ExactSizeIterator for Direct<'_> {}
 
 /// The flat list of the entry `head` starts ([`Lists::flat`]); empty when it read nothing.
-pub(crate) fn flat_of<'a>(memo: &Memo, head: &'a Head) -> &'a [Read] {
-    let Some(lists) = head.lists() else { return &[] };
+pub(crate) fn flat_of<'a>(memo: &Memo, head: &'a Head) -> FlatRows<'a> {
+    let Some(lists) = head.lists() else { return FlatRows { inputs: &[], boundaries: &[] } };
     lists.flat(memo, &|out: &mut dyn fmt::Write| name_entry(head, out))
 }
 
@@ -905,7 +958,7 @@ fn flatten_in<A: Allocator>(
             // SAFETY: a callee outlives every entry and run that names it ([`Lists`]).
             let Some(lists) = (unsafe { &*at }).lists() else { continue };
             if let Some(made) = lists.made() {
-                rows.extend_from_slice(&made.rows);
+                rows.extend(made.rows());
                 continue;
             }
             rows.extend(lists.direct());
@@ -920,7 +973,7 @@ fn flatten_in<A: Allocator>(
         rows.extend(node.rows());
         for entry in node.entries() {
             if taken.insert(entry.address()) {
-                rows.extend_from_slice(entry.rows());
+                rows.extend(entry.rows());
             }
         }
         if rows.len() >= compact_at {
@@ -964,6 +1017,31 @@ mod tests {
     use crate::{ArenaId, CycleKind, Gid, Kind, arena::Slot, arena::with_local};
 
     static BOUNDARY: Kind = Kind::new("blaze_memo::record::tests::boundary", CycleKind::Panic);
+
+    /// A made flat list keeps its boundary rows as its entry's lists do, at 16 bytes each, and
+    /// gives back every row, in order. Kept as [`Read`]s (72 bytes), flat lists made for the
+    /// solver's goals and the bodies they read (`Lists::shared`) held about 1 GiB of the heap
+    /// fifteen's slackdb codegen grew by (s62).
+    #[test]
+    fn a_flat_list_keeps_its_boundary_rows_in_the_size_of_their_kind_and_key() {
+        const BOUNDARIES: u32 = 10_000;
+        let mut reads: Vec<Read> = (0..4_u8)
+            .map(|at| {
+                let fact = Fact { id: ContentId([at; 32]), digest: ContentId([at + 1; 32]) };
+                Read::Input { kind: KindId(&AROUND_INPUTS), fact }
+            })
+            .collect();
+        reads.extend((0..BOUNDARIES).map(|at| Read::Query {
+            kind: KindId(&BOUNDARY),
+            key: Gid::in_arena(ArenaId::new(2, 0), at),
+        }));
+        reads.sort_unstable();
+        let flat = super::Flat::of(reads.clone());
+        assert!(flat.rows().iter().eq(reads.iter().copied()), "the rows read back as given, in order");
+        assert_eq!(flat.rows().len(), reads.len());
+        let held = size_of_val(&*flat.inputs) + size_of_val(&*flat.boundaries);
+        assert_eq!(held, BOUNDARIES as usize * 16 + 4 * size_of::<Read>());
+    }
 
     /// A list of what a run read directly, as a codegen run's is (a few input rows, thousands of
     /// boundaries asked): kept as it was given, in order, and its boundary rows at 16 bytes each,
