@@ -2661,10 +2661,39 @@ impl<'db> TraitImpls<'db> {
         })
     }
 
+    /// The crates of `krate` and its dependencies that can name `trait_` and hold an impl of
+    /// it (a blanket impl, one for some type, or a built-in derive), each as its place in
+    /// [`loaded_crates`], in that order: of the crates [`Self::in_crate_and_deps_for_trait_and_self_ty`]
+    /// may find an impl in, those it reads, the same for every self type. Reads each such
+    /// crate's impls of `trait_` (its trait's slot, if served), once a trait.
+    ///
+    /// Read for each self type, those slots made every (trait, self type) lookup's list a row
+    /// for each crate that can name both, whether or not it held an impl of the trait: a goal
+    /// of a type of a crate with hundreds of dependents read hundreds, and the lookups homed in
+    /// served turso_core held 834 MB of such lists in fifteen's cold build (bcold64).
+    #[blaze_memo::tracked(returns(copy), mem_tag = Infer)]
+    pub fn holders_of_trait(db: &'db Db, krate: Crate, trait_: TraitId) -> &'db [u32] {
+        blaze_mem::frame::current(|frame| {
+            let mut found = Vec::new_in(frame);
+            let loaded = loaded_crates(db, krate);
+            for at in crates_that_name(db, krate).holders(frame, trait_.krate(db), None) {
+                let holds = match frozen::served(db, loaded[at]) {
+                    true => frozen::holds(db, loaded[at], trait_),
+                    false => Self::for_crate_and_trait(db, loaded[at], trait_).holds(trait_),
+                };
+                if holds {
+                    found.push(u32::try_from(at).expect("a crate's place among the loaded fits a u32"));
+                }
+            }
+            blaze_memo::keep_slice(db.memo(), &found)
+        })
+    }
+
     /// The impls of one trait for one type in `krate` and its dependencies, in the order of
     /// [`loaded_crates`]. Reads [`Self::for_crate_and_trait`] of each crate that can name both
-    /// ([`crates_that_name`]), so an impl of another trait anywhere leaves this
-    /// unvalidated-equal, and one of `trait_` for another type reruns it equal.
+    /// ([`crates_that_name`]) and holds an impl of the trait ([`Self::holders_of_trait`]), so
+    /// an impl of another trait anywhere leaves this unvalidated-equal, and one of `trait_` for
+    /// another type reruns it equal.
     #[blaze_memo::tracked(returns(copy), mem_tag = Infer)]
     pub fn in_crate_and_deps_for_trait_and_self_ty(
         db: &'db Db,
@@ -2676,7 +2705,13 @@ impl<'db> TraitImpls<'db> {
             let mut found = Vec::new_in(frame);
             let loaded = loaded_crates(db, krate);
             let self_crate = simplified_type_module(db, &self_ty.0).map(|it| it.krate(db));
+            let mut holding = Self::holders_of_trait(db, krate, trait_).iter().peekable();
             for at in crates_that_name(db, krate).holders(frame, trait_.krate(db), self_crate) {
+                // Both ascend: a crate that names both and holds no impl of the trait is passed.
+                while holding.next_if(|it| (**it as usize) < at).is_some() {}
+                if holding.peek().is_none_or(|it| **it as usize != at) {
+                    continue;
+                }
                 if frozen::served(db, loaded[at]) {
                     // The row's entry alone, impls then derives; none is known from its slot.
                     frozen::row(db, loaded[at], trait_, &self_ty.0, |it| {
@@ -3001,6 +3036,12 @@ impl<'db> TraitImpls<'db> {
     }
 
     /// Queries whether `self_ty` has potentially applicable implementations of `trait_`.
+    /// Whether it holds an impl of `trait_`: a blanket one, one for some type, or a built-in
+    /// derive.
+    pub fn holds(&self, trait_: TraitId) -> bool {
+        self.trait_index(trait_).is_some()
+    }
+
     pub fn has_impls_for_trait_and_self_ty(
         &self,
         trait_: TraitId,

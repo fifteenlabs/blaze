@@ -214,3 +214,93 @@ fn a_warm_read_of_the_relevant_impls_allocates_nothing() {
         assert_eq!(std::hint::black_box(read()), warm);
     });
 }
+
+const HOLDERS: &str = r#"
+//- minicore: sized, copy, clone, derive
+//- /base.rs crate:base
+pub trait Shown {}
+pub trait Other {}
+pub struct S;
+impl Shown for S {}
+//- /a.rs crate:a deps:base
+use base::Shown;
+pub struct A;
+impl Shown for A {}
+impl<T: Shown> Shown for (T, A) {}
+//- /b.rs crate:b deps:base
+use base::Other;
+pub struct B;
+impl Other for B {}
+//- /main.rs crate:main deps:base,a,b
+use base::{Other, Shown, S};
+pub use a::A;
+pub use b::B;
+pub struct M;
+impl Shown for M {}
+impl Other for M {}
+impl Other for S {}
+"#;
+
+/// The impls of a trait for a type in a crate and its dependencies, as they were read before
+/// [`TraitImpls::holders_of_trait`]: the rows of every crate that can name both.
+fn read_from_every_namer<'db>(
+    db: &'db Db,
+    krate: Crate,
+    trait_: TraitId,
+    self_ty: &SimplifiedType<'db>,
+) -> Vec<AnyImplId> {
+    let mut found = Vec::new();
+    let loaded = super::loaded_crates(db, krate);
+    let self_crate = super::simplified_type_module(db, self_ty).map(|it| it.krate(db));
+    blaze_mem::frame::task(blaze_mem::Tag::Query, |frame| {
+        for at in super::crates_that_name(db, krate).holders(frame, trait_.krate(db), self_crate) {
+            let impls = TraitImpls::for_crate_and_trait(db, loaded[at], trait_);
+            let (impls, derives) = impls.for_trait_and_self_ty(trait_, self_ty);
+            found.extend(impls.iter().map(|&it| AnyImplId::from(it)));
+            found.extend(derives.iter().map(|&it| AnyImplId::from(it)));
+        }
+    });
+    found
+}
+
+/// The crates a trait's lookups read are those of the asking crate and its dependencies that
+/// hold an impl of it, in their order (`b`, which holds impls of another trait only, is not
+/// read for `Shown`); and a lookup through them finds what one through every crate that can
+/// name the trait and the type found, in its order, for every trait, self type and crate.
+#[test]
+fn a_trait_lookup_reads_the_crates_that_hold_an_impl_of_it() {
+    let db = fixture::db(HOLDERS).into_db();
+    blaze_memo::attach(&db, || {
+        let main = crate_named(&db, "main");
+        let names = |trait_: TraitId| -> Vec<String> {
+            let loaded = super::loaded_crates(&db, main);
+            TraitImpls::holders_of_trait(&db, main, trait_)
+                .iter()
+                .map(|&at| loaded[at as usize].extra_data(&db).display_name.as_ref().unwrap().to_string())
+                .collect()
+        };
+        let traits = traits_and_self_tys(&db);
+        let named = |name: &str| {
+            traits.iter().map(|it| it.0).find(|it| hir_def::signatures::TraitSignature::of(&db, *it).name.as_str() == name).unwrap()
+        };
+        let mut shown = names(named("Shown"));
+        shown.sort();
+        assert_eq!(shown, ["a", "base", "main"]);
+        let mut other = names(named("Other"));
+        other.sort();
+        assert_eq!(other, ["b", "main"]);
+        let mut compared = 0;
+        for (trait_, self_tys) in &traits {
+            for self_ty in self_tys {
+                // `main`, which can name every crate's types: a lookup of another crate names
+                // only the types its dependencies can.
+                let through_holders =
+                    TraitImpls::in_crate_and_deps_for_trait_and_self_ty(&db, main, *trait_, SelfTyKey(*self_ty));
+                let expected = read_from_every_namer(&db, main, *trait_, self_ty);
+                assert_eq!(through_holders, &expected[..], "{trait_:?} for {self_ty:?}");
+                compared += 1;
+            }
+        }
+        assert!(compared >= 6, "{compared} lookups compared");
+    });
+}

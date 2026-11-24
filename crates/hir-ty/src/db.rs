@@ -1389,6 +1389,7 @@ pub mod kinds {
             "TraitImpls::in_block_for_trait_and_self_ty";
         TRAIT_IMPLS_IN_CRATE_FOR_TRAIT = 0x2473, "TraitImpls::in_crate_for_trait";
         TRAIT_IMPLS_IN_CRATE_AND_DEPS_FOR_TRAIT = 0x2474, "TraitImpls::in_crate_and_deps_for_trait";
+        TRAIT_IMPLS_HOLDERS_OF_TRAIT = 0x2487, "TraitImpls::holders_of_trait";
         INHERENT_IMPL_COHERENT = 0x2475, "inherent_impl_coherent";
         ORPHAN_RULES_HOLD = 0x2476, "orphan_rules_hold";
         SPECIALIZES = 0x2477, "specializes_query";

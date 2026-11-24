@@ -602,6 +602,20 @@ fn trait_rest(dec: &mut Dec<'_>, mut each: impl FnMut(ImplId)) -> R<RowsOf> {
     Ok(RowsOf { at, lens })
 }
 
+/// Whether the served crate `krate` holds an impl of `trait_` (a blanket one, one for some
+/// type, or a built-in derive): its trait's slot alone, as every trait with an impl in the crate
+/// has an entry.
+pub(in crate::method_resolution) fn holds(db: &Db, krate: Crate, trait_: TraitId) -> bool {
+    let pages = Pages::of(db, krate);
+    let found = pages.find(pages.head.header.traits, trait_hash(db, trait_), |dec| {
+        Ok((trait_of(dec)? == trait_).then_some(()))
+    });
+    match found {
+        Ok(found) => found.is_some(),
+        Err(why) => pages.refuse(format_args!("whether it holds an impl of {trait_:?}"), why),
+    }
+}
+
 /// The blanket impls of `trait_` in the served crate `krate`, each given to `each` in the
 /// order they were found. A trait with no impl in the crate is known from its slot alone.
 pub(in crate::method_resolution) fn blanket(
