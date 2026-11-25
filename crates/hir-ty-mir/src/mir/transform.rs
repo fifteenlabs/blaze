@@ -120,6 +120,36 @@ impl<'f, 'db> Ctx<'f, 'db> {
         }
     }
 
+    /// `ty` with every projection in it normalized where the solver can, as rustc's
+    /// `normalize_erasing_regions`: its free regions are fresh variables for the solver, and
+    /// what the normalization needs of them is not kept (the caller erases them). A type the
+    /// solver can't fully normalize stays as it is.
+    pub(super) fn normalize_deeply(&self, ty: Ty<'db>) -> Ty<'db> {
+        use rustc_type_ir::{TypeFlags, TypeVisitableExt as _};
+        let aliases = TypeFlags::HAS_TY_PROJECTION
+            | TypeFlags::HAS_TY_FREE_ALIAS
+            | TypeFlags::HAS_TY_INHERENT;
+        if !ty.has_type_flags(aliases) || ty.has_escaping_bound_vars() {
+            return ty;
+        }
+        let infcx = &self.infcx;
+        let fresh =
+            rustc_type_ir::fold_regions(infcx.interner, ty, |region, _| match region.kind() {
+                rustc_type_ir::RegionKind::ReBound(..) => region,
+                _ => infcx.next_region_var(crate::Span::Dummy),
+            });
+        match infcx.at(&ObligationCause::dummy(), self.env).deeply_normalize(fresh) {
+            Ok(normalized) => {
+                let normalized = infcx.deeply_resolve_ignoring_regions(normalized);
+                match normalized.has_non_region_infer() {
+                    true => ty,
+                    false => normalized,
+                }
+            }
+            Err(_) => ty,
+        }
+    }
+
     /// The type of `operand` in `body`, not normalized: a static's is the `&'static T` the
     /// operand is.
     pub(super) fn operand_ty(&self, body: &MirBody<'db>, operand: &Operand) -> Ty<'db> {
@@ -286,6 +316,14 @@ pub fn runtime_promoted_mir_body_query<'db>(
 /// static that is not `#[thread_local]` (another access makes it again) and a fake borrow (only
 /// fake reads read it). Empty for a body MIR lowering refuses, as rustc's for a body with
 /// errors: that body is reported (`BorrowckSkipped`) and nothing is built from it.
+///
+/// Each type normalized, as rustc's MIR has its locals' types: an `.await`'s pinned future is
+/// `<F as IntoFuture>::IntoFuture` as inference leaves it, and an auto trait proven of that
+/// alias normalizes it again, proving `F: Future` for the witness's placeholders. An impl's
+/// header or where clauses can relate the regions of `F` there (`impl<'a> Future for W<'a, 'a>`,
+/// a `fn(Row<'a>)` a stream is mapped by), and two placeholders made to outlive each other are
+/// a "higher-ranked lifetime error" of every body that needs the future `Send`, where rustc
+/// holds `F` itself and proves `Send` of it structurally.
 pub(crate) fn compute_coroutine_witnesses<'db>(
     db: &'db Db,
     coroutine: InternedCoroutineId<'db>,
@@ -294,6 +332,7 @@ pub(crate) fn compute_coroutine_witnesses<'db>(
         return Box::default();
     };
     frame::task(Tag::Mir, |frame| {
+        let ctx = Ctx::new(db, body.owner, frame);
         let held = body.held_locals_in(frame);
         let mut ignored: framed::Bits<'_> = framed::bits_in(body.locals.len(), frame);
         for (_, block) in body.basic_blocks.iter() {
@@ -317,8 +356,7 @@ pub(crate) fn compute_coroutine_witnesses<'db>(
         held.locals
             .iter()
             .filter(|&&local| !ignored.contains(framed::local_index(local)))
-            // clone: a stored type's refcount, kept in the query's result
-            .map(|&local| body.locals[local].ty.clone())
+            .map(|&local| ctx.normalize_deeply(body.locals[local].ty.as_ref()).store())
             // alloc: the witnesses the query keeps
             .collect()
     })

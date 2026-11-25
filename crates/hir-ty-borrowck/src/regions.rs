@@ -8111,6 +8111,9 @@ mod hidden_alias_tests;
 mod env_projection_tests;
 
 #[cfg(test)]
+mod witness_alias_tests;
+
+#[cfg(test)]
 mod tests {
     use super::Shelf;
 
