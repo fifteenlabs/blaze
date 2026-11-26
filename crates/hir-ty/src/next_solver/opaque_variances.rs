@@ -57,6 +57,38 @@ pub(crate) fn variances_of_opaque<'db>(
     opaque_variances_query(interner.db, opaque).as_ref()
 }
 
+/// By argument of the opaque type `opaque`, whether rustc's opaque type has no such argument:
+/// a lifetime of its function that is late-bound or elided and that it does not capture.
+/// rustc's opaque type is generic over its parent's early-bound parameters and its own copy of
+/// each lifetime it captures, so a late-bound lifetime it leaves out is in no argument of it and
+/// is related nowhere; here every lifetime of the function is an argument, bivariant when not
+/// captured, and an invariant ambient variance (an `impl Trait` in `Cell<_>`) makes even a
+/// bivariant argument invariant (`Variance::xform`). `None` for an alias that is no opaque
+/// type of a function.
+pub fn opaque_args_rustc_lacks<'db>(
+    interner: DbInterner<'db>,
+    kind: AliasTyKind<DbInterner<'db>>,
+) -> Option<Vec<bool>> {
+    let AliasTyKind::Opaque { def_id } = kind else { return None };
+    let opaque = def_id.0;
+    if !matches!(opaque.loc(interner.db), ImplTraitId::ReturnTypeImplTrait(..)) {
+        return None;
+    }
+    let params = generics(interner, opaque.into());
+    let variances = variances_of_opaque(interner, opaque);
+    Some(
+        params
+            .iter()
+            .zip(variances.iter())
+            .map(|((param, data), variance)| {
+                matches!(param, GenericParamId::LifetimeParamId(_))
+                    && variance == Variance::Bivariant
+                    && data.is_none_or(|it| it.is_late_bound())
+            })
+            .collect(), // alloc: once an opaque type related
+    )
+}
+
 /// rustc's `TyCtxt::opt_alias_variances`: an opaque type's variances, and a trait method's
 /// `impl Trait` item's (an RPITIT projection, whose variances are its opaque type's, `variances_of`
 /// of `SolverDefId::RpititId`); `None` for any other alias, whose arguments are related
@@ -487,6 +519,36 @@ fn none<'a, 'b>(_: &'a u8, _: &'b u8) -> impl Sized + use<> {}
         let none = variances(&db, krate, opaque(&db, function(&db, krate, "none"), 0));
         assert_eq!(lifetime(&none, "'a"), Variance::Bivariant);
         assert_eq!(lifetime(&none, "'b"), Variance::Bivariant);
+    }
+
+    /// A `use<..>` of an `impl Trait` written in the return type's generic arguments, not its
+    /// top: `-> Wrap<impl Sized + use<>>` captures none of the function's lifetimes, as
+    /// fifteen-core's `-> FuturesUnordered<impl Future + use<I>>` captures none of `&self`'s or
+    /// `cx: &App`'s. Taken as listing nothing, edition 2024 captured them all, and an
+    /// invariant `FuturesUnordered` returned from a closure given `&mut App` tied the borrow of
+    /// the closure's argument to its creator: "lifetime may not live long enough" where rustc
+    /// accepts it.
+    #[test]
+    fn use_of_an_impl_trait_in_a_generic_argument_lists_what_it_captures() {
+        let (db, krate) = fixture(
+            r#"
+//- minicore: sized, phantom_data
+//- /main.rs edition:2024
+pub struct Wrap<T>(core::marker::PhantomData<T>);
+fn none<'a, 'b>(_: &'a u8, _: &'b u8) -> Wrap<impl Sized + use<>> { Wrap(core::marker::PhantomData::<u8>) }
+fn one<'a, 'b>(x: &'a u8, _: &'b u8) -> Wrap<impl Sized + use<'a>> { Wrap(core::marker::PhantomData::<&'a u8>) }
+fn all<'a, 'b>(x: &'a u8, _: &'b u8) -> Wrap<impl Sized> { Wrap(core::marker::PhantomData::<&'a u8>) }
+"#,
+        );
+        let none = variances(&db, krate, opaque(&db, function(&db, krate, "none"), 0));
+        assert_eq!(lifetime(&none, "'a"), Variance::Bivariant);
+        assert_eq!(lifetime(&none, "'b"), Variance::Bivariant);
+        let one = variances(&db, krate, opaque(&db, function(&db, krate, "one"), 0));
+        assert_eq!(lifetime(&one, "'a"), Variance::Invariant);
+        assert_eq!(lifetime(&one, "'b"), Variance::Bivariant);
+        let all = variances(&db, krate, opaque(&db, function(&db, krate, "all"), 0));
+        assert_eq!(lifetime(&all, "'a"), Variance::Invariant);
+        assert_eq!(lifetime(&all, "'b"), Variance::Invariant);
     }
 
     /// rustc's `opt_alias_variances` of an RPITIT projection is its item's variances, the

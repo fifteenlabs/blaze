@@ -4020,7 +4020,37 @@ impl<'a, 'db> Builder<'_, 'a, 'db> {
                     }
                     None => (None, Variance::Invariant),
                 };
-                self.relate_args(x.args, y.args, variances.as_deref(), ambient, at)
+                // A lifetime of the function that rustc's opaque type has no argument for (a
+                // late-bound or elided one it does not capture) is related nowhere, even under
+                // an invariant ambient variance (`Cell<impl Sized + use<>>`), which makes a
+                // bivariant argument invariant.
+                let lacks = hir_ty::next_solver::opaque_args_rustc_lacks(self.interner(), x.kind);
+                match lacks {
+                    Some(lacks) if lacks.len() == x.args.len() && lacks.iter().any(|it| *it) => {
+                        let variances = variances.as_deref();
+                        for (index, ((a, b), lacked)) in
+                            x.args.iter().zip(y.args.iter()).zip(lacks).enumerate()
+                        {
+                            if lacked {
+                                continue;
+                            }
+                            let param = variances
+                                .and_then(|it| it.get(index).copied())
+                                .unwrap_or(Variance::Invariant);
+                            let inner = ambient.xform(param);
+                            match (a.kind(), b.kind()) {
+                                (GenericArgKind::Lifetime(a), GenericArgKind::Lifetime(b)) => {
+                                    self.relate_regions(a, b, inner, at)
+                                }
+                                (GenericArgKind::Type(a), GenericArgKind::Type(b)) => {
+                                    self.relate(a, b, inner, at)
+                                }
+                                _ => (),
+                            }
+                        }
+                    }
+                    _ => self.relate_args(x.args, y.args, variances.as_deref(), ambient, at),
+                }
             }
             // A signature's associated type against what it is,
             // `<&'a mut Vec<T> as IntoIterator>::IntoIter` and `IterMut<'_, T>`, as rustc relates
@@ -8112,6 +8142,9 @@ mod env_projection_tests;
 
 #[cfg(test)]
 mod witness_alias_tests;
+
+#[cfg(test)]
+mod nested_use_tests;
 
 #[cfg(test)]
 mod tests {
