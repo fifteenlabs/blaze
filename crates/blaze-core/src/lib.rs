@@ -87,6 +87,7 @@ pub mod children {
 )]
 mod raw;
 pub mod reaped;
+pub mod process_tree;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[allow(
     unsafe_code,

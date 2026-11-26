@@ -1434,21 +1434,30 @@ const LOOK: u64 = 9;
 
 /// How often a sandboxed run's live record is looked at, on the driver's clock.
 const LOOK_EVERY: Duration = Duration::from_secs(15);
-/// How long a sandboxed run's live record may stay as it is before the run is one that makes
-/// no progress: past any one compile a script waits on, which reads as it starts.
+/// How long a sandboxed run's live record may stay as it is, while its processes neither start,
+/// end nor use CPU, before the run is one that makes no progress: past any one compile a script
+/// waits on, which reads as it starts.
 const QUIET_MOST: Duration = Duration::from_secs(600);
 
 /// The live record of a sandboxed run, beside its `OUT_DIR`, where cargo's files of it are.
 const LIVE_FILE: &str = "blaze-live";
 
 /// A sandboxed run's bound. Its sandbox appends to its live record for each file, listing and
-/// variable that it or any program it started reads, so a record that stays as it is for
-/// [`QUIET_MOST`] is a run making no progress (cc's executor sleeping for a job token that
-/// never comes): it is killed, and fails saying so. Time is the driver's: each look is a timer
-/// of [`LOOK_EVERY`], then a stamp of the record.
+/// variable that it or any program it started reads, and each look also reads the run's
+/// processes (the script's and every descendant's, [`blaze_core::process_tree`]): a run whose
+/// record stays as it is and whose processes neither start, end nor use CPU for [`QUIET_MOST`]
+/// is a run making no progress (cc's executor sleeping for a job token that never comes): it is
+/// killed, and fails saying so. A compile a script hands to a compiler server (ggml's CMake
+/// launching through `sccache`, whose server reads the sources outside the sandbox) reads
+/// nothing the record sees while it waits in the server's queue; its clients end as their
+/// compiles come back and the next ones start, and that is work (whisper-rs-sys of fifteen's
+/// cold build was killed at 1,046 s beside other builds' `sccache` load, bcold80). Time is the
+/// driver's: each look is a timer of [`LOOK_EVERY`], then a stamp of the record.
 struct Quiet {
     live: Arc<Names>,
     last: Stamp,
+    /// The run's processes at the last look that read them.
+    seen: Option<blaze_core::process_tree::Seen>,
     /// How long the record has stayed as `last`, and how long the run has run, in looks.
     quiet: Duration,
     ran: Duration,
@@ -1472,6 +1481,7 @@ impl Quiet {
         Quiet {
             live: Arc::new(names),
             last: Stamp::GONE,
+            seen: None,
             quiet: Duration::ZERO,
             ran: Duration::ZERO,
         }
@@ -1482,13 +1492,15 @@ impl Quiet {
         matches!(completion.0.wrapping_sub(tag.0), TICK | LOOK)
     }
 
-    /// A look's `completion`: the next asked while the record moves, [`Stuck`] once it has not
-    /// for [`QUIET_MOST`]. A look that fails is an error: the bound can't be kept.
+    /// A look's `completion`: the next asked while the record moves or the run's processes
+    /// (`see`, read at a look of the record) work, [`Stuck`] once neither has for
+    /// [`QUIET_MOST`]. A look that fails is an error: the bound can't be kept.
     fn step(
         &mut self,
         tag: Tag,
         completion: Completion,
         effects: &mut Vec<Effect>,
+        see: impl FnOnce() -> Option<blaze_core::process_tree::Seen>,
     ) -> Result<Option<Stuck>, String> {
         match (completion.tag.0.wrapping_sub(tag.0), completion.done) {
             (TICK, Done::Fired) => {
@@ -1501,7 +1513,15 @@ impl Quiet {
                 let Some(&now) = stamps.first() else {
                     return Err("a look at its live record was told of no file".to_owned()); // alloc: error path
                 };
-                match now == self.last {
+                let seen = see();
+                let worked = match (&seen, &self.seen) {
+                    (Some(now), Some(before)) => now.worked_since(before),
+                    _ => false,
+                };
+                if seen.is_some() {
+                    self.seen = seen;
+                }
+                match now == self.last && !worked {
                     true => self.quiet += LOOK_EVERY,
                     false => (self.last, self.quiet) = (now, Duration::ZERO),
                 }
@@ -1811,7 +1831,10 @@ impl ScriptRun {
         else {
             return;
         };
-        let what = match quiet.step(self.tag, completion, effects) {
+        let program = &start.unit.script;
+        let what = match quiet.step(self.tag, completion, effects, || {
+            blaze_core::process_tree::of_program(program)
+        }) {
             Ok(None) => return,
             Ok(Some(Stuck { quiet, ran })) => {
                 // What each of its processes is blocked in, read before the kill takes them:

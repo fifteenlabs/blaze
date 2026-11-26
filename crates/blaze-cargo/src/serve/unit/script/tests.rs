@@ -231,13 +231,13 @@ fn record(size: u64) -> Done {
 /// and what it found.
 fn look(quiet: &mut Quiet, stamped: Done) -> (Vec<Effect>, Option<Stuck>) {
     let mut effects = Vec::new();
-    assert_eq!(quiet.step(RUN, done(TICK, Done::Fired), &mut effects), Ok(None));
+    assert_eq!(quiet.step(RUN, done(TICK, Done::Fired), &mut effects, || None), Ok(None));
     assert!(
         matches!(&effects[..], [Effect::Stamp { tag, .. }] if *tag == Tag(RUN.0 + LOOK)),
         "{effects:?}"
     );
     effects.clear();
-    let found = quiet.step(RUN, done(LOOK, stamped), &mut effects).unwrap();
+    let found = quiet.step(RUN, done(LOOK, stamped), &mut effects, || None).unwrap();
     (effects, found)
 }
 
@@ -273,22 +273,59 @@ fn a_run_whose_live_record_stays_as_it_is_is_stuck_and_one_that_reads_is_not() {
     assert_eq!(found, Some(Stuck { quiet: QUIET_MOST, ran: LOOK_EVERY * (held + looks) as u32 }));
 }
 
+/// One look of `quiet` as [`look`], its run's processes read as `seen`.
+fn look_seen(
+    quiet: &mut Quiet,
+    stamped: Done,
+    seen: blaze_core::process_tree::Seen,
+) -> Option<Stuck> {
+    let mut effects = Vec::new();
+    assert_eq!(quiet.step(RUN, done(TICK, Done::Fired), &mut effects, || None), Ok(None));
+    effects.clear();
+    quiet.step(RUN, done(LOOK, stamped), &mut effects, || Some(seen)).unwrap()
+}
+
+/// A run whose record stays as it is while its processes come and go or use CPU (a CMake
+/// build whose compiles wait in a compiler server's queue) is working; once they too stay as
+/// they are for the bound, it is stuck.
+#[test]
+fn a_run_whose_processes_work_is_not_stuck_while_its_record_stays() {
+    use blaze_core::process_tree::Seen;
+    let mut effects = Vec::new();
+    let mut quiet = Quiet::begin(&name(&format!("{DIR}/blaze-live")), RUN, &mut effects);
+    let looks = (QUIET_MOST.as_secs() / LOOK_EVERY.as_secs()) as u64;
+    for at in 0..looks * 2 {
+        // A client ends and the next starts every other look; the CPU moves on the others.
+        let seen = Seen { pids: vec![10, 20 + (at / 2) as u32], cpu: at };
+        assert_eq!(look_seen(&mut quiet, record(5), seen), None, "look {at}: its processes work");
+    }
+    let still = Seen { pids: vec![10, 20 + looks as u32], cpu: looks * 2 };
+    for at in 0..looks {
+        assert_eq!(look_seen(&mut quiet, record(5), still.clone()), None, "quiet for {at} looks");
+    }
+    assert_eq!(
+        look_seen(&mut quiet, record(5), still),
+        Some(Stuck { quiet: QUIET_MOST, ran: LOOK_EVERY * (looks * 3 + 1) as u32 }),
+        "neither its record nor its processes moved for the bound"
+    );
+}
+
 #[test]
 fn a_look_that_fails_or_ends_otherwise_is_an_error() {
     let mut effects = Vec::new();
     let mut quiet = Quiet::begin(&name("w/blaze-live"), RUN, &mut effects);
     let failed = Done::Failed(IoError("Permission denied".to_owned()));
-    let error = quiet.step(RUN, done(LOOK, failed), &mut effects).unwrap_err();
+    let error = quiet.step(RUN, done(LOOK, failed), &mut effects, || None).unwrap_err();
     assert!(error.contains("Permission denied"), "{error}");
     assert!(
         quiet
-            .step(RUN, done(LOOK, Done::Stamped(Vec::new())), &mut effects)
+            .step(RUN, done(LOOK, Done::Stamped(Vec::new())), &mut effects, || None)
             .unwrap_err()
             .contains("no file")
     );
     assert!(
         quiet
-            .step(RUN, done(TICK, Done::Truncated), &mut effects)
+            .step(RUN, done(TICK, Done::Truncated), &mut effects, || None)
             .unwrap_err()
             .contains("Truncated")
     );
