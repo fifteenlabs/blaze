@@ -53,6 +53,11 @@ use std::alloc::Global;
 
 use crate::cx::Cx;
 
+/// The namespaces of [`hir_def::item_scope::ItemScope::imported_through`]'s answer.
+const NS_TYPES: usize = 0;
+const NS_VALUES: usize = 1;
+const NS_MACROS: usize = 2;
+
 /// What has an effective visibility.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Def {
@@ -441,24 +446,22 @@ impl<'db> Build<'_, '_, 'db> {
                 let items = id.def_map(db).module(db, id).scope(db);
                 for (_, per_ns) in items.entries() {
                     if let Some(it) = per_ns.types {
-                        self.binding(
-                            Some(it.def),
-                            it.vis,
-                            it.import.and_then(ImportOrExternCrate::use_),
-                            here,
-                            scope_vis,
-                            inherited,
-                        );
+                        let import = it.import.and_then(|import| {
+                            Some((import.use_()?, import.import().map(|it| (it, NS_TYPES))))
+                        });
+                        self.binding(Some(it.def), it.vis, import, here, scope_vis, inherited);
                     }
                     if let Some(it) = per_ns.values {
                         let import = it.import.map(|import| match import {
-                            ImportOrGlob::Import(it) => it.use_,
-                            ImportOrGlob::Glob(it) => it.use_,
+                            ImportOrGlob::Import(it) => (it.use_, Some((it, NS_VALUES))),
+                            ImportOrGlob::Glob(it) => (it.use_, None),
                         });
                         self.binding(Some(it.def), it.vis, import, here, scope_vis, inherited);
                     }
                     if let Some(it) = per_ns.macros {
-                        let import = it.import.and_then(ImportOrExternCrate::use_);
+                        let import = it.import.and_then(|import| {
+                            Some((import.use_()?, import.import().map(|it| (it, NS_MACROS))))
+                        });
                         self.binding(
                             Some(ModuleDefId::MacroId(it.def)),
                             it.vis,
@@ -470,7 +473,8 @@ impl<'db> Build<'_, '_, 'db> {
                     }
                 }
                 for it in items.underscore_imports() {
-                    self.binding(it.def, it.vis, Some(it.import.use_), here, scope_vis, inherited);
+                    let import = Some((it.import.use_, None));
+                    self.binding(it.def, it.vis, import, here, scope_vis, inherited);
                 }
             }
             Def::Item(ModuleDef::Adt(hir::Adt::Enum(it))) => {
@@ -524,12 +528,16 @@ impl<'db> Build<'_, '_, 'db> {
     }
 
     /// One name of a module, `update_decl_chain`: of its own definition `Direct`; through a
-    /// `use`, the `use`'s name `Direct` and its definition `Reexported` from it.
+    /// `use`, the `use`'s name `Direct` and its definition `Reexported` from it. `import` is the
+    /// `use` and, for a single import, the import and its namespace: an import of another
+    /// scope's import raises each `use` of the chain as the first, as rustc's loop over
+    /// `NameBindingKind::Import { binding }` does (`pub use acp::AgentId` of a public module
+    /// re-exports the private `acp`'s `pub use agent::AgentId`, which is so reachable).
     fn binding(
         &mut self,
         def: Option<ModuleDefId>,
         vis: hir::Visibility,
-        import: Option<UseId>,
+        import: Option<(UseId, Option<(hir_def::item_scope::ImportId, usize)>)>,
         here: Vis,
         scope_vis: Vis,
         inherited: Ev,
@@ -537,7 +545,7 @@ impl<'db> Build<'_, '_, 'db> {
         let cx = self.cx;
         let vis = vis_of(cx, vis);
         let def = def.map(|it| self.id(Def::Item(ModuleDef::from(it))));
-        let Some(use_) = import else {
+        let Some((use_, single)) = import else {
             if let Some(id) = def
                 && self.t.local[id as usize]
             {
@@ -552,6 +560,19 @@ impl<'db> Build<'_, '_, 'db> {
         };
         let id = self.id(Def::Use(use_));
         self.merge(id, decl);
+        if let Some((mut through, ns)) = single {
+            let db = cx.db;
+            // A chain of imports is acyclic (each resolved before its importer), so bounded only
+            // against a broken scope.
+            for _ in 0..64 {
+                let module = through.use_.lookup(db).container;
+                let scope = module.def_map(db).module(db, module).scope(db);
+                let Some(next) = scope.imported_through(through)[ns] else { break };
+                let id = self.id(Def::Use(next.use_));
+                self.merge(id, decl);
+                through = next;
+            }
+        }
         if let Some(id) = def
             && self.t.local[id as usize]
         {
