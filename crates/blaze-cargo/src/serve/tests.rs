@@ -5633,6 +5633,7 @@ fn each_kind_of_batch_runs_its_own_step_of_the_front_end() {
                 front: Arc::new(FakeFront { kind: JobKind::Build, runs: false }),
                 back: Default::default(),
                 hops: Arc::from(Vec::new()),
+                restart: Arc::new(super::job::restart_never()),
             },
         )
     };

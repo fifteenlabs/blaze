@@ -3961,6 +3961,15 @@ impl<D: Driver, S: Steps> Daemon<D, S> {
             self.said(said);
         }
         self.spare.happened = happened;
+        // A build's gate opened (`job::restart`): its client heard the daemon stop and asks
+        // the build again of a fresh one, which the stop's image and stores serve.
+        if self.jobs.take_restart() && self.stopping.is_none() {
+            crate::serve::said::logged!(INFO,
+                "blaze serve: pid {} stops for a fresh daemon to finish the build",
+                std::process::id(),
+            );
+            self.stop();
+        }
     }
 
     /// Whether the daemon is between requests: none is read and held for its checkout's

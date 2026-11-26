@@ -1316,6 +1316,15 @@ struct Swap {
     renew: Vec<base_db::CrateKey, std::alloc::Global>,
 }
 
+/// The swaps this process made, every job's: what a swap drops of its front end stays behind
+/// in the process (`job::restart`).
+static SWAPS_MADE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Whether this process swapped a front end mid-build ([`Swap`]).
+pub(crate) fn swapped() -> bool {
+    SWAPS_MADE.load(std::sync::atomic::Ordering::Relaxed) > 0
+}
+
 /// What a served crate's arena must hold past what it held when last served or renewed for a
 /// swap to renew it ([`Swap::regrown`]): a crate a few entries were asked of is not dropped
 /// with its dependents for them.
@@ -1588,6 +1597,7 @@ fn serve_finished(
         .collect(); // alloc: once per swap, the units of the crates served
     deps::serve(lowered, job, &units, session, kept)?;
     swap.made += 1;
+    SWAPS_MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let (after_of, after_all) = held(lowered, &stored.written);
     let gib = |bytes: usize| bytes as f64 / f64::from(1 << 30);
     let secs = |ns: i64| ns as f64 / 1e9;

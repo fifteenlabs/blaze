@@ -54,7 +54,14 @@ mod slab;
 #[blaze::sans_io]
 pub(super) mod standing;
 #[blaze::sans_io]
+mod restart;
 mod wide;
+
+/// A gate that never opens ([`restart`]), for the tests' own `Does::Compile`.
+#[cfg(test)]
+pub(super) fn restart_never() -> restart::Restart {
+    restart::Restart::never()
+}
 mod written;
 #[cfg(test)]
 mod tests;
@@ -247,6 +254,9 @@ pub enum Value<S: Steps> {
     /// A phase of a unit's compile before its last, done, and the images it relinked: its
     /// link's, which the loop keeps at once.
     Phase(usize, Vec<Image<S>>),
+    /// The check of this wide unit opened the build's gate ([`restart`]): the daemon stops and
+    /// the client asks the build of a fresh one.
+    Restart(usize),
     Answer(Result<Response, ApiError>),
     /// Answered with these, in order: a [`Work::Doc`]'s pages, warnings and documentation.
     Answers(Result<Vec<Response>, ApiError>),
@@ -530,6 +540,8 @@ pub(super) enum Does<S: Steps> {
         front: Arc<S::Front>,
         back: Arc<SegQueue<Image<S>>>,
         hops: Arc<[bool]>,
+        /// The gate before the wide units left of a swapped build ([`restart`]).
+        restart: Arc<restart::Restart>,
     },
     Select {
         front: Arc<S::Front>,
@@ -796,8 +808,16 @@ impl<S: Steps> plane::Work for Step<S> {
                 let kept = kept.lock().take();
                 self.settle(steps.lower(input, kept), Value::Lowered)
             }
-            Does::Compile { front, back, hops } => {
+            Does::Compile { front, back, hops, restart } => {
                 let (unit, phase) = Phase::of(arg);
+                if phase == Phase::Bodies && restart.opens(unit, super::unit::swapped()) {
+                    return Some(Did {
+                        outcome: Outcome::Failed {
+                            why: "the daemon stops before it, for a fresh one to build it".to_owned(), // alloc: once a build at most
+                        },
+                        value: Value::Restart(unit),
+                    });
+                }
                 let Readers { this, mut images, .. } = readers;
                 let reader = this.expect("a task that reads is posted with its reader");
                 let stands = phase == Phase::Names && hops.get(unit) == Some(&true);
@@ -3062,6 +3082,8 @@ struct Fetching {
 struct Build<S: Steps> {
     input: JobInput,
     front: Arc<S::Front>,
+    /// The gate before the wide units left of a swapped build ([`restart`]).
+    restart: Arc<restart::Restart>,
     /// The front end's writer: each task that reads it is posted with a reader made from it
     /// then, and a write waits for those readers to end, then runs on a task of its own that
     /// holds the writer ([`Does::Write`]), never on the loop.
@@ -4844,6 +4866,9 @@ impl Batches {
 
 /// The jobs of the session's [`Builder`], as the loop steps them.
 pub struct Jobs<S: Steps> {
+    /// A build's gate opened ([`restart`]): the daemon is to stop, taken by
+    /// [`Jobs::take_restart`].
+    restart_asked: bool,
     setup: Setup,
     asked: Vec<Asked>,
     /// By the slot of their [`JobId`], the session's.
@@ -5041,6 +5066,7 @@ impl<S: Steps> Jobs<S> {
         let runs = Tagged::new(run_slots, bits - run_slots, MemTag::Usercode)?;
         let paths = Paths::new(kept::budget(setup.memory));
         Ok(Jobs {
+            restart_asked: false,
             setup,
             asked: Vec::new(), // alloc: none until the session asks
             jobs: Table::new(),
@@ -5110,6 +5136,33 @@ impl<S: Steps> Jobs<S> {
 
     /// Whether no job is under way. What answered jobs left to settle ([`Settling`]) is no
     /// job: [`Jobs::quiet`] asks of it too.
+    /// Whether a build asked the daemon to stop for a fresh one to finish it ([`restart`]):
+    /// once each time it is asked.
+    pub fn take_restart(&mut self) -> bool {
+        std::mem::take(&mut self.restart_asked)
+    }
+
+    /// On the loop: wide unit `unit`'s check opened its build's gate ([`restart`]). The build's
+    /// client is told the daemon stops, and asks the build again of a fresh one; the loop
+    /// stops the daemon ([`Jobs::take_restart`]).
+    fn restart_before(&mut self, w: &mut World<'_, S>, node: NodeId, unit: usize) {
+        let Some(id) = self.batches.job_of(node) else { return };
+        let Some(job) = self.jobs.get_mut(key_of(id)) else { return };
+        let named = match &job.stage {
+            Stage::Units(build) => unit_of(&build.input.units, unit).map(|it| it.package_id),
+            _ => None,
+        };
+        // alloc: once a build at most
+        let doing = format!(
+            "restarting before the check of {}: only the units with most of the build below them \
+             are left, and a fresh daemon builds them over a front end that holds nothing else",
+            named.as_deref().unwrap_or("a wide unit"),
+        );
+        crate::serve::said::logged!(INFO, "blaze serve: {doing}");
+        w.said.push(Said::Report(id, Response::Stopping { doing }));
+        self.restart_asked = true;
+    }
+
     pub fn idle(&self) -> bool {
         self.jobs.is_empty() && self.asked.is_empty()
     }
@@ -6790,6 +6843,7 @@ impl<S: Steps> Jobs<S> {
                 self.compiled(w, node, unit, result);
             }
             Value::Phase(unit, images) => self.keep_images(node, unit, images),
+            Value::Restart(unit) => self.restart_before(w, node, unit),
             Value::Evaluated(result) => {
                 let Some(id) = self.batches.job_of(node) else { return };
                 let Some(job) = self.jobs.get_mut(key_of(id)) else { return };
@@ -8489,6 +8543,19 @@ impl<S: Steps> Jobs<S> {
                 chains
             }
         };
+        let restart = match restart::on(&input.config.invocation.env) {
+            // A unit settles on the loop by its compile ([`Jobs::compiled`]); a build script's
+            // run, by its own end, is no unit the gate waits for.
+            Ok(true) => restart::Restart::of(&is_wide, |at| {
+                last[at] != u32::MAX && all[at].mode != UnitMode::RunCustomBuild
+            }),
+            Ok(false) => restart::Restart::never(),
+            Err(what) => {
+                self.end(w, id, false, Some(ApiError::new(what, None)));
+                return;
+            }
+        };
+        let restart = Arc::new(restart); // alloc: once per build
         // alloc: a deps buffer, once per build, reused by every unit
         let mut deps = Vec::new();
         let mut next = first.0;
@@ -8636,7 +8703,12 @@ impl<S: Steps> Jobs<S> {
         // clone: refcounts, once per build
         let work = Step::of(
             &cancelled,
-            Does::Compile { front: front.clone(), back: self.paths.back.clone(), hops },
+            Does::Compile {
+                front: front.clone(),
+                back: self.paths.back.clone(),
+                hops,
+                restart: restart.clone(), // clone: a refcount, once per build
+            },
         );
         let units = &input.units;
         let package_of = {
@@ -8710,6 +8782,7 @@ impl<S: Steps> Jobs<S> {
             refused: None,
             fresh: fresh_units,
             verdicts,
+            restart,
             whole: picked.is_none() && !applying,
             applying: applying.then_some(Applying { left: count, failed: false, first: None }),
             made_wait: (count > 0).then(|| {
@@ -9006,6 +9079,7 @@ impl<S: Steps> Jobs<S> {
         if let Stage::Units(build) = &mut job.stage
             && let Some(verdict) = build.verdicts.get_mut(unit)
         {
+            build.restart.settled(unit);
             *verdict = match compiled.ok {
                 true => Verdict::Done,
                 false => Verdict::Failed {
