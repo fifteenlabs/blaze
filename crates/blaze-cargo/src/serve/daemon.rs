@@ -1072,6 +1072,9 @@ pub struct Daemon<D: Driver, S: Steps> {
     worked: bool,
     /// When the daemon was first seen with nothing to do since it last worked.
     idle_since: Option<Duration>,
+    /// [`super::signals::continues`] at the last idle look: a continue since starts the idle
+    /// stretch again ([`super::idle::stretch`]).
+    continues_seen: u32,
     /// When the memory's breakdown by area was last plotted ([`super::breakdown::EVERY`]), on
     /// the driver's clock, and which tags it wrote so far.
     broken_down: Duration,
@@ -2113,6 +2116,7 @@ impl<D: Driver, S: Steps> Daemon<D, S> {
             plotted: Duration::ZERO,
             worked: false,
             idle_since: None,
+            continues_seen: super::signals::continues(),
             broken_down: Duration::ZERO,
             shown: super::breakdown::Shown::default(),
             looked: Duration::ZERO,
@@ -3296,13 +3300,10 @@ impl<D: Driver, S: Steps> Daemon<D, S> {
         // client or launcher is connected; a run with nothing changed is answered by its
         // client alone.
         let working = working || !self.jobs.idle() || self.jobs.storing() > 0;
-        let idle_for = match working {
-            true => {
-                self.idle_since = None;
-                Duration::ZERO
-            }
-            false => now.saturating_sub(*self.idle_since.get_or_insert(now)),
-        };
+        let continues = super::signals::continues();
+        let continued = continues != self.continues_seen;
+        self.continues_seen = continues;
+        let idle_for = super::idle::stretch(&mut self.idle_since, now, working, continued);
         // What an answered build left counts until it settles: its puts wait on the store's
         // commit, which may be slow but moving well past the exit's wait, and a stop gives up
         // what has not settled within its own bound (`STOP_SETTLES_WITHIN`).

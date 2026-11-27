@@ -106,6 +106,7 @@ pub fn catch() {
         unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) };
     }
     catch_dump();
+    catch_continue();
 }
 
 /// The write end of the pipe [`stop_pipe`] made, -1 before one: [`catch`]'s handler writes a
@@ -162,6 +163,28 @@ pub fn stop_begun() {
 pub fn exit_now(exit: blaze_core::exit::Exit) -> ! {
     // SAFETY: `_exit` takes an integer and ends the process; it is safe from any thread.
     unsafe { libc::_exit(exit.code()) }
+}
+
+/// How many SIGCONTs arrived since [`catch`]: each is the end of a stop (SIGSTOP, SIGTSTP; a
+/// power guard pausing a build off AC, `^Z`, a debugger), which the loop's idle stretch does not
+/// count (`idle::stretch`).
+static CONTINUES: AtomicU32 = AtomicU32::new(0);
+
+/// How many times the process was continued after a stop since [`catch`].
+pub fn continues() -> u32 {
+    CONTINUES.load(Ordering::Acquire)
+}
+
+/// Counts SIGCONT into [`continues`]. Its default action (continuing) is the kernel's and
+/// happens whether or not a handler is set.
+#[cfg(unix)]
+fn catch_continue() {
+    extern "C" fn continued(_: libc::c_int) {
+        CONTINUES.fetch_add(1, Ordering::AcqRel);
+    }
+    let continued = continued as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    // SAFETY: `continued` only adds to an atomic, as `catch`'s handler stores to one.
+    unsafe { libc::signal(libc::SIGCONT, continued) };
 }
 
 /// Turns SIGUSR1 into [`dump_asked`].
@@ -468,6 +491,18 @@ mod tests {
         assert!(dump_asked());
         assert!(!dump_asked(), "taken once");
         assert!(!signalled(), "a dump stops nothing");
+    }
+
+    /// A SIGCONT is counted and ends nothing.
+    #[test]
+    fn sigcont_is_counted_and_ends_nothing() {
+        catch_continue();
+        let before = continues();
+        // SAFETY: `raise` sends this thread SIGCONT, whose handler `catch_continue` just
+        // installed and which only adds to an atomic.
+        assert_eq!(unsafe { libc::raise(libc::SIGCONT) }, 0);
+        assert_eq!(continues(), before + 1);
+        assert!(!signalled(), "a continue stops nothing");
     }
 
     /// A fault writes the line naming it, its address and its thread, and the process still
