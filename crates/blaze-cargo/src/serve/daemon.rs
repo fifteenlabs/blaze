@@ -1075,6 +1075,8 @@ pub struct Daemon<D: Driver, S: Steps> {
     /// [`super::signals::continues`] at the last idle look: a continue since starts the idle
     /// stretch again ([`super::idle::stretch`]).
     continues_seen: u32,
+    /// [`super::signals::continues`] at the stall watchdog's last look ([`Daemon::note_continues`]).
+    stall_continues_seen: u32,
     /// When the memory's breakdown by area was last plotted ([`super::breakdown::EVERY`]), on
     /// the driver's clock, and which tags it wrote so far.
     broken_down: Duration,
@@ -2117,6 +2119,7 @@ impl<D: Driver, S: Steps> Daemon<D, S> {
             worked: false,
             idle_since: None,
             continues_seen: super::signals::continues(),
+            stall_continues_seen: super::signals::continues(),
             broken_down: Duration::ZERO,
             shown: super::breakdown::Shown::default(),
             looked: Duration::ZERO,
@@ -2999,8 +3002,21 @@ impl<D: Driver, S: Steps> Daemon<D, S> {
     /// [`super::still::WRITE_STILL_FOR`] on readers: [`Stillness`]). Held for [`STILL_FOR`], every job with a plane request under way fails with [`Still`], naming
     /// what each node waits on and every wait of the graph, and the daemon stops, as on a stall
     /// the watchdog finds.
+    /// A continue after a stop since the last look starts the stall watchdog's and the
+    /// stillness's quiet stretches again (`Watchdog::continued`, `Stillness::continued`).
+    fn note_continues(&mut self, now: u64) {
+        let continues = super::signals::continues();
+        if continues != self.stall_continues_seen {
+            self.stall_continues_seen = continues;
+            self.watchdog.continued(now);
+            self.stillness.continued(now);
+        }
+    }
+
+    /// [`Daemon::watch`]'s first look, and the stillness's.
     fn still(&mut self) {
         let now = ns(self.driver.now());
+        self.note_continues(now);
         let pool = blaze_graph::exec::shared();
         // The pool first: a task's job sends its end before its worker sleeps, so a pool seen
         // idle has sent every end it will, and the loop sees it ready below.

@@ -107,6 +107,7 @@ fn guard(pipe: std::fs::File, bound: Duration, pulse: &Pulse, over: &Receiver<()
         return;
     }
     let mut watchdog = Watchdog::new(bound);
+    let mut continues_seen = signals::continues();
     let pool = blaze_graph::exec::shared();
     let every = look_every(bound);
     let mut stalls = Stalls::new(bound);
@@ -121,6 +122,11 @@ fn guard(pipe: std::fs::File, bound: Duration, pulse: &Pulse, over: &Receiver<()
             working: 0,
         };
         let now = now_ns();
+        let continues = signals::continues();
+        if continues != continues_seen {
+            continues_seen = continues;
+            watchdog.continued(now);
+        }
         let quiet = watchdog.tick(now, progress, true);
         let again = signals::stops_asked() >= 2;
         if quiet.is_some() || again {
