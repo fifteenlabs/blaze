@@ -83,6 +83,10 @@ rsasm = { workspace = true, optional = true }
 
 [dev-dependencies]
 blaze-alloc-count.workspace = true
+# A job on a fiber that parks and resumes on another worker reads that worker's spares
+# (`spare.rs`'s tests).
+blaze-graph.workspace = true
+crossbeam-channel.workspace = true
 # The code identity, held to what rustc says each of the code generator's crates read
 # (`toolchain/tests.rs`).
 blaze-codegen-code.workspace = true
