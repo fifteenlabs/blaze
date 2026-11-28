@@ -6,8 +6,10 @@
 //! ring's table of registered files); this is the threads', kqueue's and IOCP's.
 //!
 //! The bound: at most [`MOST`] descriptors, and never more than a quarter of the process's
-//! `RLIMIT_NOFILE`, so the table leaves the rest of the limit to sockets, pipes, watches and the
-//! files every other effect opens and closes. 1024 holds every pack of the store's direct
+//! `RLIMIT_NOFILE`, counted over every table of the process together (a daemon runs one driver
+//! a root, each with its table, and four tables of a quarter each held the whole limit, so the
+//! next spawn failed with `EMFILE`), so the tables leave the rest of the limit to sockets,
+//! pipes, watches and the files every other effect opens and closes. 1024 holds every pack of the store's direct
 //! reader ([`blaze_cas::direct`] keeps at most 64 files) many times over, and a kept descriptor
 //! costs the kernel one file object, a few hundred bytes. Past the bound the least recently read
 //! descriptor is closed: a read is never refused for room.
@@ -31,8 +33,8 @@ use std::{
     io,
     path::Path,
     sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
+        Arc, LazyLock,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -53,10 +55,45 @@ pub struct Opens {
     pub closed: u64,
 }
 
+/// How many descriptors the tables sharing it keep open together, and the most they may.
+pub(crate) struct Budget {
+    kept: AtomicUsize,
+    most: usize,
+}
+
+impl Budget {
+    pub(crate) fn new(most: usize) -> Budget {
+        assert!(most > 0, "a budget of descriptors keeps at least one");
+        Budget { kept: AtomicUsize::new(0), most }
+    }
+
+    /// One descriptor more kept, unless the budget is spent.
+    fn take(&self) -> bool {
+        self.kept
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |kept| {
+                (kept < self.most).then_some(kept + 1)
+            })
+            .is_ok()
+    }
+
+    fn give(&self, count: usize) {
+        self.kept.fetch_sub(count, Ordering::AcqRel);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn kept(&self) -> usize {
+        self.kept.load(Ordering::Acquire)
+    }
+}
+
+/// The budget every driver's table of the process shares.
+static PROCESS: LazyLock<Arc<Budget>> =
+    LazyLock::new(|| Arc::new(Budget::new(MOST.min(limit() / 4).max(1))));
+
 /// The descriptors kept open, shared by a driver's file threads.
 pub(crate) struct Descriptors {
     kept: Lock<Kept>,
-    bound: usize,
+    budget: Arc<Budget>,
     opened: AtomicU64,
     closed: AtomicU64,
     /// Every read opens its file and keeps nothing: the control of the test that a thousand
@@ -87,14 +124,14 @@ impl Kept {
 }
 
 impl Descriptors {
-    /// A table bounded by [`MOST`] and a quarter of the process's descriptor limit.
+    /// A table drawing on the process's budget: [`MOST`] and a quarter of its descriptor limit,
+    /// over every table.
     pub(crate) fn new() -> Descriptors {
-        Descriptors::bounded(MOST.min(limit() / 4).max(1))
+        Descriptors::sharing(Arc::clone(&PROCESS)) // clone: a refcount
     }
 
-    /// A table of at most `bound` descriptors.
-    pub(crate) fn bounded(bound: usize) -> Descriptors {
-        assert!(bound > 0, "a table of descriptors keeps at least one");
+    /// A table keeping descriptors out of `budget`, with every other table sharing it.
+    pub(crate) fn sharing(budget: Arc<Budget>) -> Descriptors {
         Descriptors {
             kept: Lock::new(
                 "core.descriptors",
@@ -102,7 +139,7 @@ impl Descriptors {
                 // its ring) allocates nothing for it.
                 Kept { files: HashMap::new_in(Global), clock: 0 },
             ),
-            bound,
+            budget,
             opened: AtomicU64::new(0),
             closed: AtomicU64::new(0),
             #[cfg(test)]
@@ -143,15 +180,23 @@ impl Descriptors {
                     entry.used = now;
                     (Arc::clone(&entry.file), Some(opened)) // clone: a refcount
                 }
-                None => {
-                    let closing = match kept.files.len() >= self.bound {
-                        true => kept.oldest(),
-                        false => None,
-                    };
-                    // alloc: a slot of the table, which grows to its bound once.
-                    kept.files.insert(key, Entry { file: Arc::clone(&opened), used: now }); // clone: a refcount
-                    (opened, closing)
-                }
+                // Kept in the room the budget has, else in the room of this table's least recently
+                // read; a table with none kept at a spent budget reads the file unkept.
+                None => match self.budget.take() {
+                    true => {
+                        // alloc: a slot of the table, which grows to its bound once.
+                        kept.files.insert(key, Entry { file: Arc::clone(&opened), used: now }); // clone: a refcount
+                        (opened, None)
+                    }
+                    false => match kept.oldest() {
+                        Some(closing) => {
+                            // alloc: a slot of the table, which grows to its bound once.
+                            kept.files.insert(key, Entry { file: Arc::clone(&opened), used: now }); // clone: a refcount
+                            (opened, Some(closing))
+                        }
+                        None => (opened, None),
+                    },
+                },
             }
         };
         if closing.is_some() {
@@ -187,6 +232,7 @@ impl Descriptors {
         kept.files.retain(|(kept_name, _), _| !kept_name.is_under(name));
         let gone = before - kept.files.len();
         drop(kept);
+        self.budget.give(gone);
         self.closed.fetch_add(gone as u64, Ordering::Relaxed);
     }
 
@@ -211,6 +257,12 @@ impl Descriptors {
     }
 }
 
+impl Drop for Descriptors {
+    fn drop(&mut self) {
+        self.budget.give(self.kept.lock().files.len());
+    }
+}
+
 /// The process's descriptor limit, as a count of descriptors.
 #[cfg(unix)]
 fn limit() -> usize {
@@ -224,4 +276,45 @@ fn limit() -> usize {
 #[cfg(not(unix))]
 fn limit() -> usize {
     usize::MAX
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::{Budget, Descriptors};
+    use crate::{Cache, FileName, temp::TempDir};
+
+    /// The bug: each driver's table kept up to a quarter of the limit, so four tables held all of
+    /// it and the daemon's next spawn or open failed with `EMFILE`. Tables sharing a budget keep at
+    /// most the budget together, and a table at a spent budget still reads.
+    #[test]
+    fn tables_sharing_a_budget_keep_at_most_the_budget_together() {
+        let dir = TempDir::for_test("blaze-core-budget-");
+        let names: Vec<FileName> = (0..12)
+            .map(|at| {
+                let name = FileName::new(&format!("pack-{at}")).unwrap();
+                std::fs::write(dir.path().join(name.as_str()), b"bytes").unwrap();
+                name
+            })
+            .collect();
+        let budget = Arc::new(Budget::new(4));
+        let tables: Vec<Descriptors> =
+            (0..4).map(|_| Descriptors::sharing(Arc::clone(&budget))).collect();
+        for (at, name) in names.iter().enumerate() {
+            tables[at % 4]
+                .file(dir.path(), name, Cache::Kept)
+                .expect("a read at a spent budget still reads");
+            let kept: usize = tables.iter().map(Descriptors::kept).sum();
+            assert_eq!(kept, budget.kept());
+            assert!(kept <= 4, "{kept} descriptors kept over a budget of 4");
+        }
+        assert_eq!(budget.kept(), 4);
+        tables[0].forget(&names[0]);
+        tables[0].forget(&names[4]);
+        tables[0].forget(&names[8]);
+        assert_eq!(budget.kept(), tables.iter().map(Descriptors::kept).sum::<usize>());
+        drop(tables);
+        assert_eq!(budget.kept(), 0, "a table dropped gives its descriptors back");
+    }
 }
