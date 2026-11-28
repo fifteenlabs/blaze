@@ -5480,6 +5480,10 @@ impl<S: Steps> Jobs<S> {
             return;
         }
         let request = w.plane.open(w.now, keep_going, idle);
+        // cargo's `-j N`: at most N of the build's tasks at once, as N rustc processes are.
+        if let Some(jobs) = self.jobs.get(key_of(id)).and_then(|job| jobs_asked(&job.work)) {
+            w.plane.cap(w.now, request, jobs);
+        }
         if let Some(job) = self.jobs.get_mut(key_of(id)) {
             job.request = Some(request);
             job.opening();
@@ -11612,6 +11616,24 @@ fn run_named<S: Steps>(job: &Job<S>, node: NodeId) -> String {
 /// `--fail-fast` (the CLI's `Flags::fail_fast`), so one run shows every error; `--keep-going`
 /// and `--no-fail-fast` are accepted and change nothing. A request with no cargo arguments
 /// keeps going too.
+/// cargo's `-j N`/`--jobs N` of the job's cargo arguments, when N is a whole number above 0:
+/// how many of its tasks run at once on the work pool ([`super::plane::Plane::cap`]). cargo's
+/// negative `-j` (the cores less that many) and `default` set no cap here.
+fn jobs_asked(work: &Work) -> Option<u32> {
+    let args = &targets_of(work)?.cargo.as_ref()?.args;
+    let mut words = args.iter().map(String::as_str);
+    while let Some(word) = words.next() {
+        let value = match word {
+            "-j" | "--jobs" => words.next(),
+            _ => word.strip_prefix("--jobs=").or_else(|| word.strip_prefix("-j")),
+        };
+        if let Some(value) = value {
+            return value.parse::<u32>().ok().filter(|it| *it > 0);
+        }
+    }
+    None
+}
+
 fn keeps_going(work: &Work) -> bool {
     !targets_of(work)
         .and_then(|it| it.cargo.as_ref())

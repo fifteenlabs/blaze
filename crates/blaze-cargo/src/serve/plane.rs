@@ -1290,6 +1290,12 @@ impl<W: Work, P: Predict> Plane<W, P> {
         }
     }
 
+    /// At most `work` of `request`'s tasks run at once on the work pool (cargo's `-j`).
+    pub fn cap(&mut self, at: Duration, request: RequestId, work: u32) {
+        self.step(PlaneInput::Cap { at_ns: ns(at), request, work })
+            .unwrap_or_else(|error| panic!("the plane refused to cap {request}: {error}"));
+    }
+
     /// An idle request runs from now on as one opened not idle.
     pub fn promote(&mut self, at: Duration, request: RequestId) {
         self.step(PlaneInput::Promote { at_ns: ns(at), request })

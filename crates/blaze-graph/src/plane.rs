@@ -159,6 +159,10 @@ pub enum PlaneInput {
     /// plane's virtual time as a request that had nothing ready does. Of a request not idle,
     /// or finished (and so, once released, of one not known), it does nothing.
     Promote { at_ns: u64, request: RequestId },
+    /// At most `work` of the request's tasks run at once in [`Pool::Work`] (cargo's `-j`):
+    /// what of it is ready past that waits for one of its own to end, and the threads go to the
+    /// other requests meanwhile. Zero lifts the cap. Of a request not known, it does nothing.
+    Cap { at_ns: u64, request: RequestId, work: u32 },
     /// The task the plane asked to run as `id` gave way with no result (a
     /// [`PlaneOutput::Yield`] asked): its thread is free again and its nodes ready again, each
     /// in its own request at its own priority (skipped, of a request cancelled, or failed and
@@ -197,6 +201,7 @@ impl PlaneInput {
             | PlaneInput::Close { at_ns, .. }
             | PlaneInput::Done { at_ns, .. }
             | PlaneInput::Promote { at_ns, .. }
+            | PlaneInput::Cap { at_ns, .. }
             | PlaneInput::Yielded { at_ns, .. } => *at_ns,
         }
     }
@@ -750,6 +755,11 @@ struct Request {
     running: BinaryHeap<(u64, u64, u32)>,
     /// How many of its nodes are running.
     running_now: u32,
+    /// The most of its tasks that run at once in each pool ([`PlaneInput::Cap`]): `u32::MAX`
+    /// for no cap.
+    most: [u32; 2],
+    /// Its tasks running in each pool, by the request of the node that runs each.
+    running_tasks: [u32; 2],
     nodes: Vec<u32>,
     edges: Vec<Edge>,
     names: String,
@@ -778,6 +788,8 @@ impl Request {
             vtime: [0; 2],
             running: BinaryHeap::new(),
             running_now: 0,
+            most: [u32::MAX; 2],
+            running_tasks: [0; 2],
             nodes: Vec::new(), // alloc: none, empty; kept for the slot's next request
             edges: Vec::new(), // alloc: none, empty; kept for the slot's next request
             names: String::new(), // alloc: none, empty; kept for the slot's next request
@@ -814,6 +826,8 @@ impl Request {
         self.vtime = vclock;
         debug_assert_eq!(self.running_now, 0);
         self.running.clear();
+        self.most = [u32::MAX; 2];
+        self.running_tasks = [0; 2];
         self.stats = RequestStats::default();
     }
 
@@ -1203,6 +1217,11 @@ impl<M: Memo> Plane<M> {
                 let vclock = if idle { self.idle_vclock } else { self.vclock };
                 self.requests[r as usize].open(request, seq, weight, keep_going, idle, vclock);
                 self.request_index.insert(request, handle);
+            }
+            PlaneInput::Cap { request, work, .. } => {
+                let Some(&handle) = self.request_index.get(&request) else { return Ok(()) };
+                let it = &mut self.requests[handle.index() as usize];
+                it.most[pool_at(Pool::Work)] = if work == 0 { u32::MAX } else { work };
             }
             PlaneInput::Promote { request, .. } => {
                 // A request released once it finished is no longer known.
@@ -2023,7 +2042,9 @@ impl<M: Memo> Plane<M> {
         row.running = false;
         row.yielding = false;
         let runner = t.runner as usize;
-        self.requests[self.rows[runner].request as usize].stats.ran -= 1;
+        let request = &mut self.requests[self.rows[runner].request as usize];
+        request.stats.ran -= 1;
+        request.running_tasks[p] = request.running_tasks[p].saturating_sub(1);
         self.cold[runner].flags &= !STARTED;
         let mut member = t.first;
         while member != NONE {
@@ -2066,6 +2087,8 @@ impl<M: Memo> Plane<M> {
         self.tasks[row_of(task)].running = false;
         let p = pool_at(t.pool);
         self.running[p] -= 1;
+        let runs = &mut self.requests[self.rows[t.runner as usize].request as usize].running_tasks[p];
+        *runs = runs.saturating_sub(1);
         if t.yielding {
             self.tasks[row_of(task)].yielding = false;
             self.yielding[p] -= 1;
@@ -2137,9 +2160,17 @@ impl<M: Memo> Plane<M> {
         }
     }
 
-    /// The ready node that starts next in pool `p` ([`Plane::dispatch`]).
+    /// The ready node that starts next in pool `p` ([`Plane::dispatch`]): of the request whose
+    /// turn it is among those below their cap ([`PlaneInput::Cap`]).
     fn next(&self, p: usize) -> Option<u32> {
-        let r = self.active[p].iter().copied().min_by_key(|&r| self.turn(r, p))?;
+        let r = self.active[p]
+            .iter()
+            .copied()
+            .filter(|&r| {
+                let request = &self.requests[r as usize];
+                request.running_tasks[p] < request.most[p]
+            })
+            .min_by_key(|&r| self.turn(r, p))?;
         let best = self.requests[r as usize].ready[p].first();
         Some(best.expect("an active request has a ready node of its pool").node)
     }
@@ -2190,6 +2221,7 @@ impl<M: Memo> Plane<M> {
         self.cold[m].flags |= STARTED;
         let request = &mut self.requests[self.rows[m].request as usize];
         request.stats.ran += 1;
+        request.running_tasks[p] += 1;
         let clock = if request.idle { &mut self.idle_vclock[p] } else { &mut self.vclock[p] };
         *clock = (*clock).max(request.vtime[p]);
         request.vtime[p] += request.stride;
