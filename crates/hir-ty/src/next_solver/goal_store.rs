@@ -377,7 +377,7 @@ impl Store {
         let krate = interner.krate();
         // A read list holds input facts and fact boundary rows alone: an interned value is an
         // identity, never listed.
-        for &read in reads.rows() {
+        for read in reads.flat(db) {
             scratch.facts.push(self.facts.fact_of(db, krate, read).map_err(Refusal::Read)?);
         }
         scratch.facts.sort_unstable();

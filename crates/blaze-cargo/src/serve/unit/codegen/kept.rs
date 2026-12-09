@@ -512,6 +512,17 @@ impl Rows {
         Ok(())
     }
 
+    /// One function's row set to `row`, as an apply sets it, and what takes it back: for the
+    /// tests of what a link writes after its stage ([`super::settle`]).
+    #[cfg(test)]
+    pub(crate) fn put_function(&mut self, key: InstanceKey, row: Option<ContentId>) -> Undo {
+        let mut applied = Applied::default();
+        applied.undo.built = self.built;
+        applied.undo.inputs = self.inputs;
+        self.set_function(key, row, &mut applied);
+        applied.undo
+    }
+
     /// Takes an [`Rows::apply`] back: the rows are what they were before it, digest and all
     /// (the digest is of its entries alone, never of their order).
     pub(crate) fn undo(&mut self, undo: Undo) {

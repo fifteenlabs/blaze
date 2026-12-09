@@ -10,9 +10,9 @@ use blaze_ids::ContentId;
 use blaze_items::ItemKey;
 
 use super::{
-    Full, KeptImage, Laid, LinkCause, Linked, Linking, Mounted, OutputFields, PgoFlag, StaticRow,
-    codegen_backend, full_link_note, function_rows, kept_image, linking, pgo, read_profile,
-    sanitize, static_rows,
+    Columns, Full, KeptImage, Laid, LinkCause, Linked, Linking, Mounted, OutputFields, PgoFlag,
+    StaticRow, codegen_backend, full_link_note, function_rows, kept_image, linking, pgo,
+    read_profile, sanitize, settle, static_rows,
 };
 use blaze_codegen::InstanceKey;
 
@@ -508,6 +508,48 @@ fn a_kept_image_is_taken_only_for_its_own_output_and_layout() {
     );
 }
 
+/// An image the kept link images' budget let go is linked again from nothing: its path finds
+/// none kept and says so, so its link stages against a fresh image of its output, a first link
+/// (which blaze-link's `a_patched_file_behaves_as_a_fresh_link` holds to the file a patch makes).
+/// The image linked last stays kept and is the one its own next link patches. Control: under a
+/// budget that holds both, neither is let go.
+#[test]
+fn a_kept_image_let_go_past_the_budget_is_linked_again_from_a_fresh_image() {
+    use crate::serve::job::kept::{LetGo, Shelf, Weighed};
+    let output = shared(&["f"]);
+    let (old, hot) = ("/w/target/debug/build/x-1/build-script-build", "/w/target/debug/app");
+    let weight = kept(old, &output).held();
+    assert!(weight > 0, "a kept image weighs what it holds");
+
+    let mut roomy = Shelf::new(2 * weight);
+    roomy.path();
+    roomy.path();
+    roomy.keep(0, kept(old, &output));
+    roomy.keep(1, kept(hot, &output));
+    assert!(roomy.evict().is_empty(), "both fit");
+
+    let mut shelf = Shelf::new(weight);
+    shelf.path();
+    shelf.path();
+    shelf.keep(0, kept(old, &output));
+    shelf.keep(1, kept(hot, &output));
+    assert_eq!(shelf.evict(), [LetGo { id: 0, bytes: weight }], "the least recently linked");
+    assert_eq!((shelf.kept(), shelf.held()), (1, weight));
+
+    let (image, let_go) = shelf.take(0);
+    assert!(image.is_none() && let_go, "none kept, and the take says it was let go");
+    let mut images: Vec<KeptImage> = image.into_iter().collect(); // alloc: a test's
+    let (fresh, changed, relaid) = kept_image(&mut images, old, &output, None).unwrap();
+    assert!(fresh.rows.functions.is_empty() && changed.is_none() && !relaid);
+    assert_eq!(linking(changed, Laid::Whole, true), Linking::First);
+
+    let (image, let_go) = shelf.take(1);
+    assert!(!let_go);
+    let mut images: Vec<KeptImage> = image.into_iter().collect(); // alloc: a test's
+    let (linked, changed, relaid) = kept_image(&mut images, hot, &output, None).unwrap();
+    assert_eq!((linked.rows.functions.len(), changed, relaid), (1, Some(OutputFields::default()), false));
+}
+
 /// A link blaze-link refused for want of room, which a link from scratch could not take
 /// either (a kept image out of room is linked from scratch first, `Full::NoRoom`), names the
 /// image, what overflowed and that the limit is the output's; any other refusal says no such
@@ -535,4 +577,47 @@ fn a_link_out_of_room_names_the_image_and_whose_limit_it_is() {
     assert!(no_room.contains("Patch needs 70000000 bytes and has room for 67108864"), "{no_room}");
     assert!(no_room.contains("the limit is the output's"), "{no_room}");
     assert!(!failed(None).contains("the limit is the output's"));
+}
+
+/// The columns a link computed besides its rows, for [`settle`].
+fn columns() -> Columns {
+    Columns {
+        natives: Vec::new(),
+        names: vec!["kept".to_owned()],
+        slotted: Vec::new(),
+        assumed: Vec::new(),
+    }
+}
+
+/// A link whose image took its change and then failed (a dev executable's commit, then its
+/// code memory's layout) leaves the rows and columns saying what the image holds: the next
+/// link's change is a diff against them. Taken back to the link before, a function the failed
+/// link added was in no row, never removed, and still called a callee the next link removed,
+/// which the stage refused as "removed with nothing put in its slot" in place of the failure.
+/// And a failed link is never taken as given the same as the one before.
+#[test]
+fn a_link_that_failed_after_its_image_took_the_change_leaves_the_columns_of_the_image() {
+    let output = shared(&["f"]);
+    let added = InstanceKey(ContentId([10; 32]));
+    let mut linked = kept("/out/libm.so", &output).kept;
+    linked.given = Some(ContentId([1; 32]));
+    let undo = linked.rows.put_function(added, Some(ContentId([10; 32])));
+    settle(&mut linked, true, columns(), vec!["gone".to_owned()], undo, None);
+    assert_eq!(linked.rows.functions.len(), 2, "the image holds the function the failed link added");
+    assert_eq!(linked.names, ["kept"]);
+    assert_eq!(linked.given, None);
+
+    // An image that never took it has its rows back, and every name it may still hold.
+    let mut linked = kept("/out/libm.so", &output).kept;
+    let undo = linked.rows.put_function(added, Some(ContentId([10; 32])));
+    settle(&mut linked, false, columns(), vec!["gone".to_owned()], undo, None);
+    assert_eq!(linked.rows.functions.len(), 1);
+    assert_eq!(linked.names, ["gone", "kept"]);
+
+    // A link that succeeded keeps them and writes what it was given.
+    let mut linked = kept("/out/libm.so", &output).kept;
+    let undo = linked.rows.put_function(added, Some(ContentId([10; 32])));
+    settle(&mut linked, true, columns(), Vec::new(), undo, Some(ContentId([2; 32])));
+    assert_eq!(linked.rows.functions.len(), 2);
+    assert_eq!(linked.given, Some(ContentId([2; 32])));
 }

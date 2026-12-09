@@ -88,6 +88,28 @@ pub(crate) fn exit_due(idle_for: Duration, wait: Duration, launchers: usize, und
     launchers == 0 && !undurable && idle_for >= wait
 }
 
+/// How long the daemon has been idle at `now`, its stretch's start kept in `since`: none while
+/// `working`, and a stretch begins anew at the first look after the process was continued from
+/// a stop (`continued`, `signals::continues` moved). A stopped process does nothing and hears
+/// nothing, so the stop is no idleness: a cold build paused off AC by a power guard for two
+/// hours had its daemon exit at its first look after the continue, before the build's request
+/// it was started for was read ([`exit_due`], fifteen's resume 4 of bcold81).
+pub(crate) fn stretch(
+    since: &mut Option<Duration>,
+    now: Duration,
+    working: bool,
+    continued: bool,
+) -> Duration {
+    if working {
+        *since = None;
+        return Duration::ZERO;
+    }
+    if continued {
+        *since = Some(now);
+    }
+    now.saturating_sub(*since.get_or_insert(now))
+}
+
 /// Whether this stretch of idleness gave back yet.
 pub(crate) struct Idle {
     /// How long a stretch has to be before it gives back.
@@ -129,6 +151,22 @@ impl Idle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A look after a continue starts the stretch again, so a stop of any length is not
+    /// counted toward the exit.
+    #[test]
+    fn a_stop_and_continue_starts_the_idle_stretch_again() {
+        let s = Duration::from_secs;
+        let mut since = None;
+        assert_eq!(stretch(&mut since, s(10), false, false), s(0));
+        assert_eq!(stretch(&mut since, s(25), false, false), s(15));
+        // Stopped from 25 s to 7,225 s, continued: the stretch begins at the continue.
+        assert_eq!(stretch(&mut since, s(7_225), false, true), s(0));
+        assert!(!exit_due(stretch(&mut since, s(7_230), false, false), EXIT_UNWORKED, 0, false));
+        assert!(exit_due(stretch(&mut since, s(7_255), false, false), EXIT_UNWORKED, 0, false));
+        assert_eq!(stretch(&mut since, s(7_260), true, false), s(0), "work ends a stretch");
+        assert_eq!(since, None);
+    }
 
     /// The invariant: over any run of looks, a give-back comes only at a look that saw no
     /// work and whose idle stretch is at least [`AFTER`] old, and at most once a stretch.

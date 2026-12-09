@@ -9,7 +9,8 @@ use blaze_usercode::run::OutFile;
 
 use super::{
     BYTES, CUT, LOOK, LOOK_EVERY, QUIET_MOST, Quiet, Stuck, TICK, TIMED, Writing,
-    checkout_without_git, failure, file_name, out_files, rechecks_in, verifies_in, with_reads,
+    LOADED_MOST, checkout_without_git, failure, file_name, out_files, rechecks_in, verifies_in,
+    walk, with_reads,
 };
 
 const RUN: Tag = Tag(5 << 32);
@@ -205,6 +206,22 @@ fn a_directory_the_run_left_is_no_file_of_it() {
     assert_eq!(out_files(files), [("gen/z.rs".to_owned(), std::sync::Arc::<[u8]>::from(&b"pub const Z: u8 = 1;"[..]))]);
 }
 
+/// A sandboxed run's files are the front end's as an outside run's are: Rust source and small
+/// files whole, a larger archive left on disk, where the run wrote it.
+#[test]
+fn a_sandboxed_runs_large_archive_stays_on_disk() {
+    let file = |path: &str, len: u64| OutFile {
+        path: path.to_owned(),
+        executable: false,
+        bytes: Some(std::sync::Arc::from(vec![b'x'; len as usize])),
+        link: None,
+    };
+    let big = LOADED_MOST + 1;
+    let files = vec![file("bindings.rs", big), file("libz.a", big), file("small.txt", 3)];
+    let kept: Vec<String> = out_files(files).into_iter().map(|(path, _)| path).collect();
+    assert_eq!(kept, ["bindings.rs", "small.txt"]);
+}
+
 /// A stamp of the live record at `size` bytes.
 fn record(size: u64) -> Done {
     Done::Stamped(vec![Stamp { ino: 7, size, mtime_ns: size, ctime_ns: size, mode: 0o100644 }])
@@ -214,13 +231,13 @@ fn record(size: u64) -> Done {
 /// and what it found.
 fn look(quiet: &mut Quiet, stamped: Done) -> (Vec<Effect>, Option<Stuck>) {
     let mut effects = Vec::new();
-    assert_eq!(quiet.step(RUN, done(TICK, Done::Fired), &mut effects), Ok(None));
+    assert_eq!(quiet.step(RUN, done(TICK, Done::Fired), &mut effects, || None), Ok(None));
     assert!(
         matches!(&effects[..], [Effect::Stamp { tag, .. }] if *tag == Tag(RUN.0 + LOOK)),
         "{effects:?}"
     );
     effects.clear();
-    let found = quiet.step(RUN, done(LOOK, stamped), &mut effects).unwrap();
+    let found = quiet.step(RUN, done(LOOK, stamped), &mut effects, || None).unwrap();
     (effects, found)
 }
 
@@ -256,22 +273,59 @@ fn a_run_whose_live_record_stays_as_it_is_is_stuck_and_one_that_reads_is_not() {
     assert_eq!(found, Some(Stuck { quiet: QUIET_MOST, ran: LOOK_EVERY * (held + looks) as u32 }));
 }
 
+/// One look of `quiet` as [`look`], its run's processes read as `seen`.
+fn look_seen(
+    quiet: &mut Quiet,
+    stamped: Done,
+    seen: blaze_core::process_tree::Seen,
+) -> Option<Stuck> {
+    let mut effects = Vec::new();
+    assert_eq!(quiet.step(RUN, done(TICK, Done::Fired), &mut effects, || None), Ok(None));
+    effects.clear();
+    quiet.step(RUN, done(LOOK, stamped), &mut effects, || Some(seen)).unwrap()
+}
+
+/// A run whose record stays as it is while its processes come and go or use CPU (a CMake
+/// build whose compiles wait in a compiler server's queue) is working; once they too stay as
+/// they are for the bound, it is stuck.
+#[test]
+fn a_run_whose_processes_work_is_not_stuck_while_its_record_stays() {
+    use blaze_core::process_tree::Seen;
+    let mut effects = Vec::new();
+    let mut quiet = Quiet::begin(&name(&format!("{DIR}/blaze-live")), RUN, &mut effects);
+    let looks = (QUIET_MOST.as_secs() / LOOK_EVERY.as_secs()) as u64;
+    for at in 0..looks * 2 {
+        // A client ends and the next starts every other look; the CPU moves on the others.
+        let seen = Seen { pids: vec![10, 20 + (at / 2) as u32], cpu: at };
+        assert_eq!(look_seen(&mut quiet, record(5), seen), None, "look {at}: its processes work");
+    }
+    let still = Seen { pids: vec![10, 20 + looks as u32], cpu: looks * 2 };
+    for at in 0..looks {
+        assert_eq!(look_seen(&mut quiet, record(5), still.clone()), None, "quiet for {at} looks");
+    }
+    assert_eq!(
+        look_seen(&mut quiet, record(5), still),
+        Some(Stuck { quiet: QUIET_MOST, ran: LOOK_EVERY * (looks * 3 + 1) as u32 }),
+        "neither its record nor its processes moved for the bound"
+    );
+}
+
 #[test]
 fn a_look_that_fails_or_ends_otherwise_is_an_error() {
     let mut effects = Vec::new();
     let mut quiet = Quiet::begin(&name("w/blaze-live"), RUN, &mut effects);
     let failed = Done::Failed(IoError("Permission denied".to_owned()));
-    let error = quiet.step(RUN, done(LOOK, failed), &mut effects).unwrap_err();
+    let error = quiet.step(RUN, done(LOOK, failed), &mut effects, || None).unwrap_err();
     assert!(error.contains("Permission denied"), "{error}");
     assert!(
         quiet
-            .step(RUN, done(LOOK, Done::Stamped(Vec::new())), &mut effects)
+            .step(RUN, done(LOOK, Done::Stamped(Vec::new())), &mut effects, || None)
             .unwrap_err()
             .contains("no file")
     );
     assert!(
         quiet
-            .step(RUN, done(TICK, Done::Truncated), &mut effects)
+            .step(RUN, done(TICK, Done::Truncated), &mut effects, || None)
             .unwrap_err()
             .contains("Truncated")
     );
@@ -406,4 +460,28 @@ fn a_git_dependencys_script_that_found_no_repository_names_blazes_checkout() {
     let cause = report.facts.iter().find(|it| it.key == "cause").expect("the cause is a fact");
     let cause = format!("{:?}", cause.text);
     assert!(cause.contains(root) && cause.contains("has no `.git`"), "{cause}");
+}
+
+/// What a run outside the sandbox left in its `OUT_DIR` is made the front end's whole where it
+/// is Rust source or small, and left on disk where it is a larger file of anything else (an
+/// archive, an object, a nested build's target directory), which an include reads from there.
+#[test]
+fn an_outside_runs_large_build_tree_stays_on_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |rel: &str, len: u64| {
+        let at = dir.path().join(rel);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(at, vec![b'x'; len as usize]).unwrap();
+    };
+    let big = LOADED_MOST + 1;
+    write("bindings.rs", big);
+    write("generated/small.txt", 10);
+    write("generated/at_most.bin", LOADED_MOST);
+    write("libz.a", big);
+    write("build/CMakeFiles/z.dir/z.c.o", big);
+    write("target/release/deps/libcubeb.rlib", big);
+    let files = walk(dir.path()).unwrap();
+    let names: Vec<&str> = files.iter().map(|(path, _)| path.as_str()).collect();
+    assert_eq!(names, ["bindings.rs", "generated/at_most.bin", "generated/small.txt"]);
+    assert_eq!(files[0].1.len() as u64, big, "Rust source is loaded whatever its size");
 }

@@ -351,6 +351,10 @@ impl<M: Memo> Plane<M> {
                 let task = self.running_task(id)?;
                 self.yielded(at, task, &mut out, &mut touched);
             }
+            // The model keeps no caps: the generated runs it is compared over ask none
+            // (`plane_tests::a_capped_request_runs_at_most_its_cap_and_leaves_the_threads_to_others`
+            // checks the plane's own).
+            PlaneInput::Cap { .. } => panic!("the reference model is given no cap"),
         }
         self.after(at, out, touched)
     }

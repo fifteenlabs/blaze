@@ -70,6 +70,9 @@ pub type MakeGiven = Box<dyn Fn(&blaze_memo::Builder, &blaze_memo::Inputs<'_>) +
 /// It has no `Default`: a build's is [`Db::new`] and a test's [`Db::for_tests`], each given the
 /// session's fact boundaries by its caller, and which one is never left to a default.
 pub struct Db {
+    /// The pass this copy is asked for ([`Db::in_pass`]), whose entries may point into any
+    /// arena of `snap`: declared first, so dropped before the snapshot it holds.
+    pass: Option<std::sync::Arc<blaze_memo::Pass, Global>>,
     snap: std::sync::Arc<Snap, Global>,
     files: Arc<Files>,
     /// The world; `None` in a [`Reader`]'s copy, which only reads its snapshot.
@@ -304,6 +307,7 @@ impl Db {
         files.forget();
         world.forget();
         Db {
+            pass: None,
             snap: std::sync::Arc::new_in(made.snap, Global),
             files,
             world: Some(Box::new_in(world, Global)),
@@ -448,26 +452,32 @@ impl Db {
     /// root, or else one another source root names (a `#[path]` module outside its package),
     /// tracked through [`crate::named`] so a root that names it later reruns the reader.
     pub fn resolve_path(&self, path: AnchoredPath<'_>) -> Option<FileId> {
-        let root = self.file_source_root(path.anchor).source_root_id(self);
-        let root = self.source_root(root).source_root_ref(self);
-        if let Some(file) = root.resolve_path(path) {
+        if let Some(file) = self.resolve_path_in_root(path) {
             return Some(file);
         }
+        let root = self.file_source_root(path.anchor).source_root_id(self);
+        let root = self.source_root(root).source_root_ref(self);
         // clone: only for a path outside the anchor's source root, rare; `join` makes one too.
         let mut target = root.path_for_file(&path.anchor)?.clone();
         target.pop();
         let target = target.join(path.path)?;
-        let file = crate::named::lookup(self, &target)?;
-        let there = self.source_root(self.file_source_root(file).source_root_id(self));
-        (there.source_root_ref(self).file_for_path(&target) == Some(&file)).then_some(file)
+        crate::named::lookup(self, &target)
+    }
+
+    /// The file of the anchor's own source root that `path` names relative to its anchor,
+    /// reading that root alone: a caller with several candidates for one file (a module's
+    /// `name.rs` and `name/mod.rs`) asks each here first, so the ones the root has never
+    /// reach [`crate::named`], whose miss makes the reader run again whenever any source root
+    /// names a new path.
+    pub fn resolve_path_in_root(&self, path: AnchoredPath<'_>) -> Option<FileId> {
+        let root = self.file_source_root(path.anchor).source_root_id(self);
+        self.source_root(root).source_root_ref(self).resolve_path(path)
     }
 
     /// The file a source root names at `path`, tracked as [`Db::resolve_path`]'s lookup outside
     /// the anchor's root is.
     pub fn file_for_path(&self, path: &VfsPath) -> Option<FileId> {
-        let file = crate::named::lookup(self, path)?;
-        let there = self.source_root(self.file_source_root(file).source_root_id(self));
-        (there.source_root_ref(self).file_for_path(path) == Some(&file)).then_some(file)
+        crate::named::lookup(self, path)
     }
 
     /// The path the file's source root has it at.
@@ -726,9 +736,26 @@ impl Db {
         Ok((place.line().checked_sub(1).ok_or(())?, column - 1))
     }
 
-    /// A reader's copy: the same snapshot and files, no world.
+    /// A reader's copy for a pass over this snapshot (a unit's codegen): what the queries marked
+    /// `#[tracked(pass)]` compute when the pass asks them is kept in a table of the copy's own
+    /// ([`blaze_memo::Pass`]), freed when the last copy of it drops, so it lasts as long as the
+    /// pass and no longer. Every other entry goes to its arena as through this database.
+    pub fn in_pass(&self) -> Db {
+        Db {
+            pass: Some(std::sync::Arc::new_in(blaze_memo::Pass::new(&self.snap.memo), Global)),
+            ..self.reader_copy()
+        }
+    }
+
+    /// The pass this copy is asked for ([`Db::in_pass`]), if any.
+    pub fn pass(&self) -> Option<&blaze_memo::Pass> {
+        self.pass.as_deref()
+    }
+
+    /// A reader's copy: the same snapshot and files, no world, and the same pass if any.
     pub(crate) fn reader_copy(&self) -> Db {
         Db {
+            pass: self.pass.clone(), // clone: a reference count
             snap: std::sync::Arc::clone(&self.snap),
             files: Arc::clone(&self.files),
             world: None,
@@ -1366,6 +1393,11 @@ impl blaze_memo::Database for Db {
     #[inline]
     fn memo(&self) -> &blaze_memo::Memo {
         &self.snap.memo
+    }
+
+    #[inline]
+    fn pass(&self) -> Option<&blaze_memo::Pass> {
+        self.pass.as_deref()
     }
 }
 

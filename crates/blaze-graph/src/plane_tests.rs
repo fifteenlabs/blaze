@@ -1989,3 +1989,28 @@ fn an_open_failure_runs_its_dependents_only_under_keep_going() {
     assert_eq!(moves(&out)[1..], [(2, NodeState::Skipped { because: 1 })]);
     assert_eq!(finished(&out), [(1, false)]);
 }
+
+/// cargo's `-j`: a request capped at two work tasks runs two of its four ready ones, the
+/// other request takes the threads left, and the capped one starts its next only as one of
+/// its own ends. Zero lifts the cap.
+#[test]
+fn a_capped_request_runs_at_most_its_cap_and_leaves_the_threads_to_others() {
+    let mut plane = Plane::new(config(1, 6)).unwrap();
+    open(&mut plane, 1, 1, true);
+    open(&mut plane, 2, 1, true);
+    let cap = |work| PlaneInput::Cap { at_ns: 0, request: RequestId(1), work };
+    assert!(plane.step(cap(2)).unwrap().is_empty());
+    let first = runs(&add(&mut plane, 1, (1..=4).map(|id| work(id, &[], 1)).collect()));
+    assert_eq!(first.len(), 2, "two of request 1's four: {first:?}");
+    let second = runs(&add(&mut plane, 2, (11..=14).map(|id| work(id, &[], 1)).collect()));
+    assert_eq!(second.len(), 4, "request 2 takes the threads request 1 leaves: {second:?}");
+    let next = runs(&built(&mut plane, first[0]));
+    assert_eq!(next.len(), 1, "one ended, one more of request 1: {next:?}");
+    assert!((1..=4).contains(&next[0]), "{next:?}");
+    let lifted = runs(&plane.step(cap(0)).unwrap());
+    assert!(lifted.is_empty(), "every thread is busy: {lifted:?}");
+    // Lifted, request 1 runs a third task of its own on the thread request 2 frees.
+    let after = runs(&built(&mut plane, 11));
+    assert_eq!(after.len(), 1, "{after:?}");
+    assert!((1..=4).contains(&after[0]), "request 1's last ready task: {after:?}");
+}

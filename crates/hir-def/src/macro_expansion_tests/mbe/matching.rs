@@ -89,7 +89,9 @@ fn main() {
 macro_rules! asi { ($($stmt:stmt)*) => ($($stmt)*); }
 
 fn main() {
-    let a = 2 let b = 5 drop(b-a)println!("{}", a+b)
+    let a = 2;
+    let b = 5;
+    drop(b-a)println!("{}", a+b)
 }
 "#]],
     )
@@ -112,7 +114,8 @@ macro_rules! m {
 stringify!(;
 |;
 |92|;
-|let x = 92|;
+|let x = 92;
+|;
 |loop {}
 |;
 |);
@@ -309,6 +312,32 @@ fn f() { match 1 {
     a=>match 2 {
         b=>(a, b)
     }
+}; }
+"#]],
+    );
+}
+
+/// A `let` statement a `$s:stmt` took needs no `;` after it where it goes, as to rustc: the
+/// statement is whole (fast-cat 0.1's `concat_str!` puts `let`s it carried through calls of
+/// itself one after another in a block).
+#[test]
+fn a_let_statement_fragment_needs_no_semicolon_after_it() {
+    check(
+        r#"
+macro_rules! m {
+    ($($s:stmt,)*) => { { $($s)* let r = 0; r } };
+}
+fn f() { let x = m!(let a = 1, let b = 2,); }
+"#,
+        expect![[r#"
+macro_rules! m {
+    ($($s:stmt,)*) => { { $($s)* let r = 0; r } };
+}
+fn f() { let x =  {
+    let a = 1;
+    let b = 2;
+    let r = 0;
+    r
 }; }
 "#]],
     );

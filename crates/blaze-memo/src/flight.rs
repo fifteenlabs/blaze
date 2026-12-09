@@ -28,11 +28,15 @@ use crate::{ArenaId, Kind};
 pub struct FlightKey(pub [u8; 32]);
 
 impl FlightKey {
-    pub(crate) fn of(kind: &Kind, arena: ArenaId, hash: u64) -> FlightKey {
+    /// The flight of a key of `kind` homed in `arena`, or in the table of pass `pass`
+    /// ([`crate::Pass`]; 0 for an arena's): two passes computing one key at once each run it,
+    /// for each its own table.
+    pub(crate) fn of(kind: &Kind, arena: ArenaId, hash: u64, pass: u64) -> FlightKey {
         let mut bytes = [0; 32];
         bytes[..8].copy_from_slice(&kind.id().to_le_bytes());
         bytes[8..12].copy_from_slice(&arena.bits().to_le_bytes());
         bytes[12..20].copy_from_slice(&hash.to_le_bytes());
+        bytes[20..28].copy_from_slice(&pass.to_le_bytes());
         FlightKey(bytes)
     }
 }

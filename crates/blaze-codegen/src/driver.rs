@@ -4802,10 +4802,9 @@ impl<'a, B: Prepare> Build<'a, B> {
             })
         };
 
-        // Every summary: stored, else from the IR, which is kept for the compile, else the one
-        // another build of the memo made ([`crate::flight`]), by its store key: this build then
-        // prepares the function only if it compiles or imports it. Sorted by key once, in
-        // `imports::decide`.
+        // Every summary: stored, else from the IR, built for it and let go of, else the one
+        // another build of the memo made ([`crate::flight`]), by its store key. Sorted by key
+        // once, in `imports::decide`.
         let mut summaries: blaze_hash::HashMap<InstanceKey, Summary, Global> =
             blaze_hash::HashMap::with_capacity_in(jobs.len(), Global);
         let mut prepared: HashMap<InstanceKey, B::Prepared> = HashMap::new();
@@ -4852,17 +4851,22 @@ impl<'a, B: Prepare> Build<'a, B> {
             let job = by_name[name];
             (job.name, job.unit.item, job.node.described.name.as_str())
         };
+        // A function's IR is built for its summary and let go of with it: its compile, after
+        // every summary of the build is in, builds it again, as it does for a function whose
+        // summary the store gave. Kept between the two, the IR of every release function of
+        // the unit was held at once: slackdb's 133,583 held about 4 GiB (cranelift's IR, the
+        // pre-linked modules) while its summaries were made, the last of the heap that took
+        // fifteen's cold build past 84 GiB (bcold60). Building it again costs its prepare and
+        // pre-link once more; the compile's IR is the same, built from the same pass.
         let summarize_one = |name: InstanceKey| {
             let mut piece = Out::default();
             let job = by_name[&name];
             let made = prepare_node(self.backend, self.frontend, &job.unit, job.spec, job.node);
             let summarized = made.and_then(|(_, mut made)| {
-                let (summary, export) =
-                    self.backend.summarize(&job.unit, job.spec, &mut made, &job.node.refs)?;
-                Ok((summary, export, made))
+                self.backend.summarize(&job.unit, job.spec, &mut made, &job.node.refs)
             });
             match summarized {
-                Ok((summary, export, made)) => {
+                Ok((summary, export)) => {
                     let bytes = summary.encode();
                     piece.put(
                         By::node(job.name, &job.unit),
@@ -4884,7 +4888,7 @@ impl<'a, B: Prepare> Build<'a, B> {
                             ),
                         ));
                     }
-                    (Some(flight.0), (piece, Some((name, summary, export, made))))
+                    (Some(flight.0), (piece, Some((name, summary, export))))
                 }
                 Err(why) => {
                     piece.errors.push(naming(why, &job.node.described.name));
@@ -4898,10 +4902,9 @@ impl<'a, B: Prepare> Build<'a, B> {
             match it {
                 Flown::Ran((piece, made)) => {
                     out.absorb(piece);
-                    if let Some((name, summary, export, made)) = made {
+                    if let Some((name, summary, export)) = made {
                         summaries.insert(name, summary);
                         exports.insert(name, export);
-                        prepared.insert(name, made);
                     }
                 }
                 Flown::Landed(name, _) => flown.push((name, summary_flight(&name))),
@@ -5036,34 +5039,26 @@ impl<'a, B: Prepare> Build<'a, B> {
         // blob key; its template is kept in the memo under that key, a domain of its own, and
         // lands the moment it is, so a build that waited for it or asks after takes it there.
         // What a compile needs, its IR and its imports' exports, is made in its run, so only
-        // the build that runs it prepares for it: its IR as the summaries left it, else made
-        // here; an import's export as the summaries left it, else made once of this build's
+        // the build that runs it prepares for it: its IR made here (the summaries let theirs
+        // go); an import's export as the summaries left it, else made once of this build's
         // runs ([`Exports`]), its IR then kept for that import's own compile.
-        let items: Vec<(
-            InstanceKey,
-            (InstanceKey, Imports, Vec<Target>, Key, Option<B::Prepared>),
-        )> = (missing.into_iter())
+        let items: Vec<(InstanceKey, (InstanceKey, Imports, Vec<Target>, Key))> = (missing
+            .into_iter())
             .map(|(name, imports, refs, blob_key)| {
-                (InstanceKey(blob_key.0), (name, imports, refs, blob_key, prepared.remove(&name)))
+                (InstanceKey(blob_key.0), (name, imports, refs, blob_key))
             })
             // alloc: per build, sized by its store misses
             .collect();
-        let name = |it: &(InstanceKey, Imports, Vec<Target>, Key, Option<B::Prepared>)| {
+        let name = |it: &(InstanceKey, Imports, Vec<Target>, Key)| {
             let job = by_name[&it.0];
             (job.name, job.unit.item, job.node.described.name.as_str())
         };
         let made_here = Exports::<B>::default();
-        let compile = |(name, imports, refs, blob_key, made): (
-            InstanceKey,
-            Imports,
-            Vec<Target>,
-            Key,
-            Option<B::Prepared>,
-        )| {
+        let compile = |(name, imports, refs, blob_key): (InstanceKey, Imports, Vec<Target>, Key)| {
             let mut out = Out::default();
             let job = by_name[&name];
             let key = job.unit.instance.key();
-            let made = match made.or_else(|| made_here.spare.lock().remove(&name)) {
+            let made = match made_here.spare.lock().remove(&name) {
                 Some(made) => made,
                 None => {
                     match prepare_node(self.backend, self.frontend, &job.unit, job.spec, job.node) {
@@ -5144,7 +5139,7 @@ impl<'a, B: Prepare> Build<'a, B> {
         for it in self.fly(items, name, compile, &mut out.errors) {
             match it {
                 Flown::Ran(piece) => out.absorb(piece),
-                Flown::Landed((name, _, refs, blob_key, _), _) => {
+                Flown::Landed((name, _, refs, blob_key), _) => {
                     self.landed_release(&by_name, &name, &refs, blob_key, out)
                 }
             }

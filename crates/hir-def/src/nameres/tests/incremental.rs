@@ -165,6 +165,56 @@ pub const BAZ: u32 = 0;
     );
 }
 
+/// The invariant: a crate whose modules are all in its own source root (here one of
+/// `name/mod.rs` form, whose `name.rs` candidate no root has) reads no named path, so a source
+/// root that names a new path (every build script's `OUT_DIR` in a cold build, set as its
+/// script ends) keeps its arena and does not collect its def map again. Before, the `name.rs`
+/// candidate missed in the crate's root and was looked up among every root's named paths,
+/// whose arena moves with each new path: in a cold build of a large workspace every crate,
+/// `core` among them, was made again at each script's end.
+#[test]
+fn a_new_path_named_elsewhere_keeps_a_crate_whose_modules_are_in_its_root() {
+    use base_db::{FileSet, SourceRoot, SourceRootId, VfsPath};
+    use span::FileId;
+
+    let fx = fixture::db(
+        r#"
+//- /lib.rs crate:a
+mod foo;
+pub use foo::Bar;
+
+//- /foo/mod.rs
+pub struct Bar;
+"#,
+    );
+    let mut db = fx.into_db();
+    // The script's `OUT_DIR` is a root before the script runs, with no file yet: a root added
+    // moves every crate's arena index, so it is added first.
+    let (out_root, out) = (SourceRootId(1000), FileId::from_raw(1000));
+    db.commit_with(|edit| {
+        edit.set_source_root(out_root, triomphe::Arc::new(SourceRoot::new_local(FileSet::default())));
+    });
+    let krate = db.fetch_test_crate();
+    crate_def_map(&db, krate);
+    let key = krate.key(&db);
+    let mut dropped = Vec::new();
+    let events = db.runs_in_write(|db| {
+        let committed = db.commit_with(|edit| {
+            edit.set_file_text(out, "pub fn generated() {}").set_file_source_root(out, out_root);
+            let mut set = FileSet::default();
+            set.insert(out, VfsPath::new_virtual_path("/target/out/generated.rs".to_owned()));
+            edit.set_source_root(out_root, triomphe::Arc::new(SourceRoot::new_local(set)));
+        });
+        dropped.extend(committed.dropped.iter().copied());
+        crate_def_map(db, db.krate(key));
+    });
+    use blaze_memo::Id as _;
+    let arena = db.krate(key).gid().arena().index();
+    assert!(!dropped.contains(&arena), "the crate's arena ({arena}) was dropped: {dropped:?}");
+    let rerun = events.iter().filter(|it| it.is::<crate::nameres::crate_resolution>(&(db.krate(key),))).count();
+    assert_eq!(rerun, 0, "the crate's def map was collected again");
+}
+
 // PORT (round 20): false by design on blaze-memo, left failing, snapshot not re-blessed (as
 // are the three `typing_inside_*_should_not_invalidate_def_map` below). It claimed an edit
 // inside a body leaves the crate's def map verified; on the port the edit makes the edited

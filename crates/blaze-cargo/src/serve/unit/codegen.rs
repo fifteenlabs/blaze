@@ -29,7 +29,10 @@ use hir_ty_codegen::v2::{
 };
 
 use super::{Job, Real, UnitReader, compile::Written, files::Mounted, graph::flag, script};
-use crate::serve::work::{Full, Linking, Made, OutputFields};
+use crate::serve::{
+    direct::{DirectReading, Which},
+    work::{Full, Linking, Made, OutputFields},
+};
 
 type KeptImage = crate::serve::work::Image<Real>;
 
@@ -47,6 +50,10 @@ pub(crate) enum Makes {
     Executable,
     /// A `cdylib` or a proc macro, under its file's name.
     Shared { proc_macro: bool },
+    /// A `staticlib`: the program a `cdylib` of the library would be, its code an object in an
+    /// archive with the static libraries its crates bundle ([`blaze_link::staticlib`]), for
+    /// another linker to take.
+    Static,
 }
 
 /// Whether the build is asked for `unit` itself (a root of its unit graph: a plain `build` or
@@ -73,7 +80,6 @@ pub(crate) fn makes(unit: &Unit, asked: bool) -> Result<Makes, String> {
         return Ok(Makes::Shared { proc_macro: false });
     }
     if has("staticlib") || has("dylib") {
-        let kind = if has("staticlib") { "staticlib" } else { "dylib" };
         // cargo writes every crate type a library lists, a dependency's too, but a dependency's
         // `staticlib` or `dylib` is a file no step of the build reads: what depends on the
         // library links its `rlib`, and an archive or dylib in `deps/` is no output a program
@@ -81,17 +87,23 @@ pub(crate) fn makes(unit: &Unit, asked: bool) -> Result<Makes, String> {
         // build only depends on, which is also an `rlib` (`lib`), is built as that rlib and
         // nothing else; the programs that link it behave as under cargo (tree-sitter-highlight's
         // `crate-type = ["lib", "staticlib"]`). Where the build is asked for the library itself,
-        // or it has no rlib to link, the file is what is asked for, and this linker does not
-        // write it: an error naming it, never a build that quietly leaves it out.
+        // or it has no rlib to link, the file is what is asked for: a `staticlib` is made (a
+        // C build's nested `cargo build` of the Rust library it links, cubeb-sys' of
+        // cubeb-coreaudio-rs), and a `dylib`, which this linker does not write, is an error
+        // naming it, never a build that quietly leaves it out.
         let rlib = has("lib") || has("rlib");
         if asked || !rlib {
+            if has("staticlib") {
+                return Ok(Makes::Static);
+            }
             let why = match asked {
                 true => "the build is asked for this library",
                 false => "it has no `lib` or `rlib` its dependents could link instead",
             };
             return Err(format!(
-                "`{}` asks for a `{kind}`, which blaze's linker does not write ({why}): crate \
-                 types `lib`, `rlib`, `cdylib`, `proc-macro` and `bin` are what it builds",
+                "`{}` asks for a `dylib`, which blaze's linker does not write ({why}): crate \
+                 types `lib`, `rlib`, `staticlib`, `cdylib`, `proc-macro` and `bin` are what it \
+                 builds",
                 target.name
             ));
         }
@@ -128,7 +140,8 @@ fn root_kind(unit: &Unit, makes: &Makes, wasm: bool) -> Result<RootKind, String>
                 unit.target.name
             ));
         }
-        Makes::Shared { proc_macro: false } => RootKind::Shared,
+        // A staticlib's roots are a cdylib's: what code outside it can reach.
+        Makes::Shared { proc_macro: false } | Makes::Static => RootKind::Shared,
         Makes::Library => RootKind::Library,
     })
 }
@@ -235,8 +248,10 @@ pub(crate) fn origin(job: &Job, at: usize, unit: &Unit) -> Result<Origin, String
 /// The build goal unit `unit`'s code is compiled for (docs/v2/plan/design/tiers.md): the
 /// request's `--goal` when it gave one, else its profile's own
 /// ([`Goal::of_profile`]: `dev` edits, `release` is `max`). Build-time code (a build script, a
-/// proc macro, what they depend on) runs once during the build and is no part of the program
-/// the request waits for: its goal is its own profile's whatever the request says.
+/// proc macro, what they depend on) is no part of the program the request waits for, so the
+/// request's goal is not its own: native build-time code's is [`Goal::of_build_time`] (`max`
+/// wherever this blaze has LLVM, as the build waits for it to run and no edit reaches it), a
+/// wasm macro's its profile's.
 ///
 /// `--goal max` of a profile that asks for `codegen-backend = "stencil"` is refused, naming
 /// both: that profile's every function is tier 0 code, and `max` is never answered with it.
@@ -245,6 +260,10 @@ pub(crate) fn goal(job: &Job, unit: usize) -> Result<Goal, String> {
     let profile = &u.profile;
     let backend = profile.codegen_backend.as_deref();
     let asked = match build_time(job, unit).0 {
+        true if !u.macro_wasm => {
+            let llvm = hir_ty_codegen::v2::has_llvm();
+            return Ok(Goal::of_build_time(&profile.name, &profile.opt_level, backend, llvm));
+        }
         true => None,
         false => job.input.goal,
     };
@@ -987,7 +1006,7 @@ impl Generated<'_> {
         store: &crate::serve::direct::Stores,
         frame: &blaze_mem::frame::Frame,
     ) -> Result<Vec<hir_ty_codegen::v2::report::Reported>, String> {
-        use crate::serve::direct::{self, Which};
+        use crate::serve::direct;
         let workspace = &self.built.editable;
         // alloc: once per unit reported, a function each
         let mut reports = Vec::new();
@@ -1113,21 +1132,6 @@ pub(crate) fn test_roots(job: &Job, reader: &UnitReader, unit: usize) -> Result<
         .map_err(|it| it.what)
 }
 
-/// The store as a build reads it: with no lock, under the build's guard.
-struct Reading<'a> {
-    store: &'a blaze_cas::Reader,
-    guard: &'a blaze_cas::Guard,
-}
-
-impl blaze_codegen::driver::Lookup for Reading<'_> {
-    fn read(&self, key: &blaze_cas::Key) -> Result<Option<&[u8]>, String> {
-        match self.store.get(self.guard, key) {
-            Ok(entry) => Ok(entry.map(|it| it.bytes)),
-            Err(corrupt) => Err(corrupt.to_string()),
-        }
-    }
-}
-
 /// Whether a unit's link maps the dependency image: a dev executable, which runs on the
 /// daemon's code memory and takes edits. [`policy`] makes a unit live only when it
 /// [`runs_in_process`] (a binary's build or a test binary for the host that links the dev
@@ -1167,7 +1171,7 @@ pub(crate) fn generate<'db>(
     // (`MirOptions::heap_to_stack`): known of a unit that links a program, never of a library
     // whose program is linked later, which may bring its own `#[global_allocator]`.
     let heap_to_stack = match makes {
-        Makes::Executable | Makes::Shared { .. } => {
+        Makes::Executable | Makes::Shared { .. } | Makes::Static => {
             hir_ty_codegen::v2::allocations_unobserved(reader.db(), krate)
                 // alloc: an error
                 .map_err(|it| format!("unit {unit} (`{}` of {}): {it}", u.target.name, u.pkg_id))?
@@ -1178,7 +1182,13 @@ pub(crate) fn generate<'db>(
     // A cancelled job's build stops within a function: its caller posts it again.
     let build_time = build_time(job, unit);
     let image = links_image(makes, &policy);
-    let frontend = frontend(reader, mounted, build_time)
+    // The unit's codegen is one pass over the database ([`base_db::Db::in_pass`]): what its walk
+    // and its code alone ask (bodies optimized for code, each instance's walk, the bodies built
+    // in) is kept for the pass and freed as this returns, not for the daemon's life. Kept for
+    // every pass, a cold build of fifteen held gigabytes a unit that no later unit read.
+    let db = reader.db().in_pass();
+    let frontend = frontend_over(&db, reader.paths(), reader.spellings(), mounted, build_time)
+        .with_walks(reader.walks())
         .with_policy(&policy)
         .with_image(image)
         .with_stop(&job.input.cancelled);
@@ -1216,43 +1226,48 @@ pub(crate) fn generate<'db>(
     if policy.mode == BuildMode::Launched {
         // The view the start reads: what the next build asks what changed since.
         let view = blaze_codegen::backend::Frontend::view(&frontend);
-        let guard = blaze_cas::enter();
-        let store = Reading { store: &job.input.store, guard: &guard };
-        let build = Build::new(&backends, &frontend, &policy, &job.memo)
-            .owned_by(&u.target.name)
-            .keeping(&kept)
-            .recording(&job.input.store);
-        let start = match build.start(&asked, &roots.statics, "main", &store) {
-            Ok(start) => start,
-            Err(errors) => {
-                if let Some(put) = profile {
-                    unput_profile(job, put);
+        // The start's reads are direct reads into the task's frame: the build holds no guard and
+        // pins no page of the store's pool while it runs.
+        return blaze_mem::frame::current(|frame| {
+            let store = DirectReading::new(&job.input.reads, Which::Home, frame);
+            let build = Build::new(&backends, &frontend, &policy, &job.memo)
+                .owned_by(&u.target.name)
+                .keeping(&kept)
+                .recording(&job.input.store);
+            let start = match build.start(&asked, &roots.statics, "main", &store) {
+                Ok(start) => start,
+                Err(errors) => {
+                    if let Some(put) = profile {
+                        unput_profile(job, put);
+                    }
+                    return Ok(Err(refused(reader, mounted.root(), errors)));
                 }
-                return Ok(Err(refused(reader, mounted.root(), errors)));
-            }
-        };
-        let (prepared, puts) = super::run::launch::prepare(
-            job,
-            unit,
-            reader,
-            mounted,
-            build_time,
-            (&frontend, &build, &policy),
-            view,
-            start,
-            &store,
-        )?;
-        // The start's records join the unit's puts as a walked build's do (`compile` moves
-        // `built.puts` into them).
-        let mut built = Built::default();
-        built.puts = puts;
-        built.puts.extend(profile);
-        let launch = Some(blaze_core::lock::Lock::new("serve.unit.codegen.launch", Some(prepared)));
-        return Ok(Ok(Parts { built, roots, policy, image, build_time, kept, launch }));
+            };
+            let (prepared, puts) = super::run::launch::prepare(
+                job,
+                unit,
+                reader,
+                mounted,
+                build_time,
+                (&frontend, &build, &policy),
+                view,
+                start,
+                &store,
+            )?;
+            // The start's records join the unit's puts as a walked build's do (`compile` moves
+            // `built.puts` into them).
+            let mut built = Built::default();
+            built.puts = puts;
+            built.puts.extend(profile);
+            let launch = Some(blaze_core::lock::Lock::new("serve.unit.codegen.launch", Some(prepared)));
+            Ok(Ok(Parts { built, roots, policy, image, build_time, kept, launch }))
+        });
     }
-    let built = {
-        let guard = blaze_cas::enter();
-        let store = Reading { store: &job.input.store, guard: &guard };
+    // The walk's reads are direct reads into the task's frame: the build holds no guard and pins
+    // no page of the store's pool however long it runs. The describe records stay on the pool
+    // (`Records for Reader`): each is one lookup under a guard of its own call.
+    let built = blaze_mem::frame::current(|frame| {
+        let store = DirectReading::new(&job.input.reads, Which::Home, frame);
         Build::new(&backends, &frontend, &policy, &job.memo)
             .owned_by(&u.target.name)
             .verify_store(verify)
@@ -1263,7 +1278,7 @@ pub(crate) fn generate<'db>(
             // each describe made is among the build's puts.
             .recording(&job.input.store)
             .run_with_statics(&asked, &roots.statics, &roots.check_roots(origin), &store)
-    };
+    });
     match built {
         Ok(mut built) => {
             built.puts.extend(profile);
@@ -2159,6 +2174,9 @@ fn link_at(
     if generated.policy.mode == BuildMode::Launched {
         return launched(job, unit, path, generated).map_err(LinkCause::Given);
     }
+    if *makes == Makes::Static {
+        return archived(job, unit, krate, path, generated);
+    }
     let debug = match generated.policy.profile.debuginfo {
         DebugInfo::None => blaze_link::Debug::None,
         _ => blaze_link::Debug::Lines,
@@ -2458,6 +2476,110 @@ fn link_at(
     })
 }
 
+/// A `staticlib`'s link ([`blaze_link::staticlib`]): the program's code one relocatable
+/// object, archived with the members of each static library its crates bundle (a `static`
+/// library not marked `-bundle`, found where its crate's compile finds it, as rustc bundles
+/// it) and their `global_asm!` objects. What they link shared (a `dylib`, a framework) is
+/// for the link that takes the archive to name, as with rustc's. No image is kept: the file
+/// is written whole at every link.
+fn archived(
+    job: &Job,
+    unit: usize,
+    krate: base_db::Crate,
+    path: &str,
+    generated: &Generated<'_>,
+) -> Result<LinkMade, LinkCause> {
+    let u = job.unit(unit).map_err(|it| it.what)?;
+    let built = generated.built;
+    let _span = tracing::info_span!(target: "blaze", "link staticlib", unit = %path).entered();
+    let name = path.rsplit('/').next().unwrap_or(path).to_owned();
+    let runs = match u.platform {
+        None => blaze_link::target::RunsOn::Here,
+        Some(_) => blaze_link::target::RunsOn::Elsewhere,
+    };
+    let output = blaze_link::target::output(
+        triple(job, u),
+        Some((name, Vec::new())),
+        blaze_link::Debug::None,
+        false,
+        runs,
+    )
+    .map_err(|error| LinkCause::Linker { step: LinkStep::Output, error })?;
+    let Natives { crates, search, assembled, .. } =
+        natives(job, unit, krate, generated.db, &generated.frontend, triple(job, u))?;
+    // Each bundled library's file, read off the machine: the record holds its contents' hash,
+    // through the job's table of the files it looked at, as an image's natives are.
+    let mut files = blaze_usercode::inputs::Disk::new(Vec::new(), &job.input.looks);
+    let mut read: Vec<Read> = Vec::new();
+    let mut bundled: Vec<(String, Vec<u8>)> = Vec::new();
+    for natives in &crates {
+        for lib in &natives.libs {
+            let NativeLibKind::Static { bundle: true, .. } = lib.kind else { continue };
+            let file = match (lib.verbatim, output.format) {
+                (true, _) => lib.name.clone(),
+                (false, blaze_link::Format::Pe) => format!("{}.lib", lib.name),
+                (false, _) => format!("lib{}.a", lib.name),
+            };
+            let Some(found) = natives
+                .search
+                .iter()
+                .chain(&search)
+                .map(|dir| dir.join(&file))
+                .find(|it| it.is_file())
+            else {
+                return Err(LinkCause::Given(format!(
+                    "the static library `{}` the staticlib bundles, `{file}`, is in none of the \
+                     directories its crate's compile looks in: {:?}",
+                    lib.name,
+                    natives.search.iter().chain(&search).collect::<Vec<_>>()
+                )));
+            };
+            let hash = blaze_usercode::trace::Inputs::file(&mut files, &found)
+                .map_err(LinkCause::Native)?
+                .ok_or_else(|| LinkCause::NativeGone(found.clone()))?;
+            let bytes = std::fs::read(&found).map_err(|error| {
+                LinkCause::Native(blaze_usercode::inputs::Unreadable {
+                    path: found.clone(),
+                    error: error.to_string(),
+                })
+            })?;
+            let path = found.to_string_lossy().into_owned();
+            read.push((path.clone(), ContentId(hash)));
+            bundled.push((path, bytes));
+        }
+    }
+    let spans = generated.spans()?;
+    let program = blaze_link::staticlib::Program {
+        functions: &built.functions,
+        statics: &built.statics,
+        symbols: &built.symbols,
+        static_symbols: &built.static_symbols,
+        debug_names: &built.debug_names,
+        spans,
+    };
+    let object = blaze_link::staticlib::object(&output, &program)
+        .map_err(|what| LinkCause::Given(format!("{path}: {what}")))?;
+    let object_name = format!("{}.o", u.target.name);
+    let mut members: Vec<(&str, &[u8])> = vec![(object_name.as_str(), &object[..])];
+    members.extend(assembled.iter().map(|it| (it.name.as_str(), &it.bytes[..])));
+    members.extend(bundled.iter().map(|(name, bytes)| (name.as_str(), &bytes[..])));
+    let bytes = blaze_link::staticlib::archive(output.format, &members)
+        .map_err(|what| LinkCause::Given(format!("{path}: {what}")))?;
+    let tiers = tiers(job, unit, built, generated.policy.toolchain.arch).map_err(LinkCause::Given)?;
+    let file = blaze_cas::Sparse { len: bytes.len() as u64, runs: vec![(0, bytes.clone())] };
+    Ok(LinkMade {
+        written: Written::Bytes(bytes),
+        made: Some(Made::Whole(file)),
+        side: Vec::new(),
+        read,
+        table: None,
+        how: Linking::Full(Full::NotIncremental),
+        tiers,
+        restart: None,
+        whole: None,
+    })
+}
+
 /// A launcher program's link ([`super::run::launch::link`]): the file at `path` is blaze's
 /// launcher, a sidecar beside it (and beside the copy a run starts it from) names the program,
 /// and the launchers running the program were told of this build. Nothing is laid out, so
@@ -2726,8 +2848,8 @@ const SHIPPED_NATIVE: &str = "blaze v2 link shipped native input 1";
 /// [`link`]'s change of `linked` to what `generated` built, with the crates' `global_asm!`
 /// objects `assembled` and the native inputs `located`, laid out by `heat` where the image is
 /// laid out whole, and what was done to the image ([`Laid`]).
-/// Its columns are written only once the image has taken the change, so after an error they
-/// still say what the image holds.
+/// Its columns are written once it is known whether the image took the change ([`settle`]),
+/// so after an error they still say what the image holds.
 #[expect(clippy::too_many_arguments, reason = "the link's inputs, each its own")]
 fn relink(
     job: &Job,
@@ -3023,6 +3145,7 @@ fn relink(
         ranges = tracing::field::Empty,
     )
     .entered();
+    let before = linked.image.generation();
     let made = linked
         .image
         .stage(change)
@@ -3071,18 +3194,16 @@ fn relink(
             }
         });
     drop(patching);
+    let took = linked.image.generation() != before;
+    let columns = Columns { natives: new_natives, names: kept_names, slotted, assumed };
     let (filed, laid, told) = match made {
         Ok(made) => made,
         Err(cause) => {
-            untaken(linked, kept_names, gone_names, undo);
+            settle(linked, took, columns, gone_names, undo, None);
             return Err(cause);
         }
     };
-    linked.natives = new_natives;
-    linked.names = kept_names;
-    linked.slotted = slotted;
-    linked.assumed = assumed;
-    linked.given = Some(given);
+    settle(linked, took, columns, gone_names, undo, Some(given));
     let table = {
         let _span = tracing::info_span!(target: "blaze", "link tables", unit = %path).entered();
         tests_table(test, path, generated, linked)?
@@ -3234,6 +3355,47 @@ fn lists<'a>(
         added.iter().map(|key| functions.need(key).map(|it| &**it)).collect::<Result<_, _>>()?,
         new_statics.iter().map(|id| statics.need(id)).collect::<Result<_, _>>()?,
     ))
+}
+
+/// What a link made of [`Linked`]'s columns besides its rows (which [`kept::Rows::apply`]
+/// wrote before the stage, and `undo` takes back), to write once it is known whether the
+/// image took the change.
+struct Columns {
+    natives: Vec<ContentId>,
+    names: Vec<String>,
+    slotted: Vec<(ContentId, InstanceKey)>,
+    assumed: Vec<(ItemKey, Assumed)>,
+}
+
+/// Writes `linked`'s columns after a link: what the image holds. An image that `took` the
+/// change (its generation moved) holds the new columns and rows whether or not a step after
+/// it failed: a dev executable's commit takes the change before steps that can still fail
+/// (laying out its code memory, `inproc::load`). Taken back, the next link's change was a
+/// diff against an image that was no longer there: functions the failed link added were in
+/// no row, so they were never removed, and a callee they still called was removed under
+/// them, which the stage refused as `... is removed with nothing put in its slot, and ...
+/// still calls it` (`Stage::dangling`), hiding the failure that left them so. An image that
+/// did not take it is put back as it was ([`untaken`]), with every name it may still hold
+/// (`gone`). `given` is what the link was given when it succeeded; a failed link is made
+/// again, never taken as unchanged.
+fn settle(
+    linked: &mut Linked,
+    took: bool,
+    columns: Columns,
+    gone: Vec<String>,
+    undo: kept::Undo,
+    given: Option<ContentId>,
+) {
+    let Columns { natives, names, slotted, assumed } = columns;
+    if took || given.is_some() {
+        linked.natives = natives;
+        linked.names = names;
+        linked.slotted = slotted;
+        linked.assumed = assumed;
+    } else {
+        untaken(linked, names, gone, undo);
+    }
+    linked.given = given;
 }
 
 /// A test binary's table, by which its tests are selected and which only its link numbers;

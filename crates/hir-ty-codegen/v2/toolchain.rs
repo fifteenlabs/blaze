@@ -356,6 +356,12 @@ fn id_of(code: &CodegenCode, target_data: &TargetData) -> ContentId {
     hasher.finish()
 }
 
+/// Whether this blaze has LLVM, as every toolchain's `llvm` says: for a choice of tier only a
+/// blaze with LLVM can make, before any toolchain is made (`blaze_api::Goal::of_build_time`).
+pub fn has_llvm() -> bool {
+    cfg!(feature = "llvm")
+}
+
 /// The pinned LLVM's version and commit; `None` for a blaze built without it.
 fn llvm() -> Option<String> {
     if !cfg!(feature = "llvm") {

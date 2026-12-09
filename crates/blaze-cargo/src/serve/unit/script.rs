@@ -218,6 +218,7 @@ fn script_env(job: &Job, run: usize) -> Result<(bs::Unit, Vec<(OsString, OsStrin
         job.plan(run).map_err(|it| it.what)?,
         !outside(job, run),
     );
+    let env = reaching_blaze(env, &job.shared.tools, job.shared.home.as_deref())?;
     let vars = blaze_build_script::env(&unit, &env).map_err(|error| error.0)?.vars;
     Ok((unit, vars))
 }
@@ -502,6 +503,35 @@ pub(crate) fn inherited(
     env.into_iter().map(|(name, value)| (OsString::from(name), OsString::from(value))).collect()
 }
 
+/// `env` ([`inherited`]) with what reaches the daemon that runs the script: blaze's `tools`
+/// first on `PATH`, so a `cargo` (or `rustc`, `rustdoc`) that the script or a program it starts
+/// runs by name is blaze's stand-in, as `CARGO` and `RUSTC` already are; and the daemon's
+/// `home`, the `BLAZE_HOME` it was started with, so that `cargo` asks this daemon and not the
+/// default home's (none: the default is the daemon's too). A nested build (cubeb-sys' CMake
+/// runs `cargo build` of cubeb-coreaudio-rs for the staticlib it links) is then blaze's, served
+/// beside the build that runs the script, and no cargo or rustc runs (docs/no-rustc.md). Both
+/// are of the walk set ([`blaze_usercode::confine::WALK_NAMES`]), so a program started with an
+/// environment of the script's making (`Command::env`, as the `cmake` crate starts CMake) still
+/// has them. Sorted by name and each once, as `env` is.
+pub(crate) fn reaching_blaze(
+    mut env: Vec<(OsString, OsString)>,
+    tools: &Path,
+    home: Option<&Path>,
+) -> Result<Vec<(OsString, OsString)>, String> {
+    let had = env.iter().position(|it| it.0 == "PATH").map(|at| env.remove(at).1);
+    let dirs = std::iter::once(tools.to_path_buf())
+        .chain(had.iter().flat_map(std::env::split_paths).filter(|it| it != tools));
+    let path = std::env::join_paths(dirs)
+        .map_err(|error| format!("blaze's tools {} can't go on PATH: {error}", tools.display()))?;
+    env.push(("PATH".into(), path));
+    if let Some(home) = home {
+        env.retain(|it| it.0 != "BLAZE_HOME");
+        env.push(("BLAZE_HOME".into(), home.as_os_str().to_owned()));
+    }
+    env.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(env)
+}
+
 /// How a run ended, judged as cargo judges it.
 #[derive(Debug)]
 pub(crate) struct Judged {
@@ -730,12 +760,36 @@ pub(crate) fn executed(package_id: &str, output: &Output, out_dir: &str) -> Buil
 /// The files a run left in its `OUT_DIR`, by `/`-separated path under it, moved out of its
 /// value. A directory (no bytes) is no file: it is there on disk, which the run restored.
 /// The files of a run's result as the front end applies them ([`blaze_lower::Ran::files`]):
-/// each the result's own bytes, shared, never a copy.
+/// each the result's own bytes, shared, never a copy; those the front end holds
+/// ([`held_by_front_end`]), the rest on disk, where the run left them or [`start`] restored
+/// them. Held whole, the archives and objects of fifteen's sandboxed runs were 0.57 GiB of
+/// the heap for the whole cold build (bcold60).
 fn out_files(files: Vec<OutFile>) -> Vec<(String, Arc<[u8]>)> {
-    files.into_iter().filter_map(|file| Some((file.path, file.bytes?))).collect()
+    files
+        .into_iter()
+        .filter_map(|file| Some((file.path, file.bytes?)))
+        .filter(|(path, bytes)| held_by_front_end(path, bytes.len() as u64))
+        .collect()
 }
 
-/// Every file under `dir`, by `/`-separated path: what a run outside the sandbox left.
+/// Whether the front end holds a file of `len` bytes a run left at `path` in its `OUT_DIR`:
+/// Rust source of any size and every other file of at most [`LOADED_MOST`] bytes. A larger
+/// file stays on disk, where an `include!`, `include_str!` or `include_bytes!` that names it
+/// reads it as it reads any file outside the view (`base_db::Files::included_file`, kept
+/// current as the disk changes): an archive or object the run built, which only the link
+/// reads, from disk.
+fn held_by_front_end(path: &str, len: u64) -> bool {
+    path.ends_with(".rs") || len <= LOADED_MOST
+}
+
+/// The largest file other than Rust source that [`walk`] makes the front end's.
+const LOADED_MOST: u64 = 1 << 20;
+
+/// Every file under `dir` that the front end holds ([`held_by_front_end`]), by `/`-separated
+/// path: what a run outside the sandbox left. Such a run's `OUT_DIR` is its build tree:
+/// CMake's, a nested cargo's target directory, the objects and archives it linked, which
+/// nothing but the link reads, from disk. Held whole, those of fifteen's cold build were
+/// 1.93 GiB of the heap in 92 files of up to 145 MiB, for the whole build (bcold60).
 fn walk(dir: &Path) -> Result<Vec<(String, Arc<[u8]>)>, String> {
     let mut out = Vec::new();
     let mut pending = vec![PathBuf::new()];
@@ -759,11 +813,19 @@ fn walk(dir: &Path) -> Result<Vec<(String, Arc<[u8]>)>, String> {
             if kind.is_dir() {
                 pending.push(rel);
             } else if kind.is_file() {
+                let path = rel.to_string_lossy().replace('\\', "/");
+                let len = entry
+                    .metadata()
+                    .map_err(|error| format!("{}: {error}", entry.path().display()))?
+                    .len();
+                if !held_by_front_end(&path, len) {
+                    continue;
+                }
                 let bytes = std::fs::read(entry.path())
                     .map_err(|error| format!("{}: {error}", entry.path().display()))?;
                 // alloc: once a file, its bytes moved into the one allocation the front end
                 // shares (the read buffer let go)
-                out.push((rel.to_string_lossy().replace('\\', "/"), Arc::<[u8]>::from(bytes)));
+                out.push((path, Arc::<[u8]>::from(bytes)));
             }
         }
     }
@@ -1171,6 +1233,8 @@ fn prepare(job: &Job, run: usize) -> Result<Option<Start>, ApiError> {
     let unit = script_unit(&of, run)
         .map_err(|what| ApiError::new(what, Some(format!("the build script of unit {run}"))))?;
     let env = inherited(&job.input.config.invocation.env, job.plan(run)?, !outside(job, run));
+    let env = reaching_blaze(env, &job.shared.tools, job.shared.home.as_deref())
+        .map_err(|what| ApiError::new(what, Some(unit.package.descr())))?;
     let Some((_, code)) = program else {
         let disk = blaze_usercode::inputs::Disk::new(Vec::new(), &job.input.looks);
         return Ok(Some(Start { unit, env, disk, how: How::Inert, elided }));
@@ -1182,6 +1246,9 @@ fn prepare(job: &Job, run: usize) -> Result<Option<Start>, ApiError> {
         job.shared.launcher.clone(),
         job.shared.tools.clone(),
     ];
+    // The daemon's socket, which the sandbox lets a run connect to as one its read set names:
+    // what the script's `cargo` asks its nested build of ([`reaching_blaze`]).
+    read.extend(job.shared.socket.clone());
     // Each pinned native input it is given is read where it is laid out, and its digest is
     // part of the run's key ([`Place::pinned`]).
     let pinned: Vec<(String, String)> = given(&job.input.native, &unit)
@@ -1367,21 +1434,30 @@ const LOOK: u64 = 9;
 
 /// How often a sandboxed run's live record is looked at, on the driver's clock.
 const LOOK_EVERY: Duration = Duration::from_secs(15);
-/// How long a sandboxed run's live record may stay as it is before the run is one that makes
-/// no progress: past any one compile a script waits on, which reads as it starts.
+/// How long a sandboxed run's live record may stay as it is, while its processes neither start,
+/// end nor use CPU, before the run is one that makes no progress: past any one compile a script
+/// waits on, which reads as it starts.
 const QUIET_MOST: Duration = Duration::from_secs(600);
 
 /// The live record of a sandboxed run, beside its `OUT_DIR`, where cargo's files of it are.
 const LIVE_FILE: &str = "blaze-live";
 
 /// A sandboxed run's bound. Its sandbox appends to its live record for each file, listing and
-/// variable that it or any program it started reads, so a record that stays as it is for
-/// [`QUIET_MOST`] is a run making no progress (cc's executor sleeping for a job token that
-/// never comes): it is killed, and fails saying so. Time is the driver's: each look is a timer
-/// of [`LOOK_EVERY`], then a stamp of the record.
+/// variable that it or any program it started reads, and each look also reads the run's
+/// processes (the script's and every descendant's, [`blaze_core::process_tree`]): a run whose
+/// record stays as it is and whose processes neither start, end nor use CPU for [`QUIET_MOST`]
+/// is a run making no progress (cc's executor sleeping for a job token that never comes): it is
+/// killed, and fails saying so. A compile a script hands to a compiler server (ggml's CMake
+/// launching through `sccache`, whose server reads the sources outside the sandbox) reads
+/// nothing the record sees while it waits in the server's queue; its clients end as their
+/// compiles come back and the next ones start, and that is work (whisper-rs-sys of fifteen's
+/// cold build was killed at 1,046 s beside other builds' `sccache` load, bcold80). Time is the
+/// driver's: each look is a timer of [`LOOK_EVERY`], then a stamp of the record.
 struct Quiet {
     live: Arc<Names>,
     last: Stamp,
+    /// The run's processes at the last look that read them.
+    seen: Option<blaze_core::process_tree::Seen>,
     /// How long the record has stayed as `last`, and how long the run has run, in looks.
     quiet: Duration,
     ran: Duration,
@@ -1405,6 +1481,7 @@ impl Quiet {
         Quiet {
             live: Arc::new(names),
             last: Stamp::GONE,
+            seen: None,
             quiet: Duration::ZERO,
             ran: Duration::ZERO,
         }
@@ -1415,13 +1492,15 @@ impl Quiet {
         matches!(completion.0.wrapping_sub(tag.0), TICK | LOOK)
     }
 
-    /// A look's `completion`: the next asked while the record moves, [`Stuck`] once it has not
-    /// for [`QUIET_MOST`]. A look that fails is an error: the bound can't be kept.
+    /// A look's `completion`: the next asked while the record moves or the run's processes
+    /// (`see`, read at a look of the record) work, [`Stuck`] once neither has for
+    /// [`QUIET_MOST`]. A look that fails is an error: the bound can't be kept.
     fn step(
         &mut self,
         tag: Tag,
         completion: Completion,
         effects: &mut Vec<Effect>,
+        see: impl FnOnce() -> Option<blaze_core::process_tree::Seen>,
     ) -> Result<Option<Stuck>, String> {
         match (completion.tag.0.wrapping_sub(tag.0), completion.done) {
             (TICK, Done::Fired) => {
@@ -1434,7 +1513,15 @@ impl Quiet {
                 let Some(&now) = stamps.first() else {
                     return Err("a look at its live record was told of no file".to_owned()); // alloc: error path
                 };
-                match now == self.last {
+                let seen = see();
+                let worked = match (&seen, &self.seen) {
+                    (Some(now), Some(before)) => now.worked_since(before),
+                    _ => false,
+                };
+                if seen.is_some() {
+                    self.seen = seen;
+                }
+                match now == self.last && !worked {
                     true => self.quiet += LOOK_EVERY,
                     false => (self.last, self.quiet) = (now, Duration::ZERO),
                 }
@@ -1744,7 +1831,10 @@ impl ScriptRun {
         else {
             return;
         };
-        let what = match quiet.step(self.tag, completion, effects) {
+        let program = &start.unit.script;
+        let what = match quiet.step(self.tag, completion, effects, || {
+            blaze_core::process_tree::of_program(program)
+        }) {
             Ok(None) => return,
             Ok(Some(Stuck { quiet, ran })) => {
                 // What each of its processes is blocked in, read before the kill takes them:

@@ -78,3 +78,37 @@ fn the_oracle_catches_a_file_of_its_own_kept_on_the_heap() {
     let heap = heap_after_a_large_value(HeapPlant::KeepsExternalMemory);
     assert!(heap >= 16 << 20, "it holds {heap} bytes");
 }
+
+/// The bytes a store's packs hold in memory for the commit in flight, by their capacities.
+fn pack_memory(store: &Store) -> u64 {
+    store.tiers[0].packs.iter().map(|pack| pack.memory.capacity() as u64).sum()
+}
+
+/// The invariant: a commit copies a bounded part of what the writers put since the last one
+/// into its packs, however much that was, and the commits that follow take the rest, each
+/// record ending in a pack and every put durable. A commit that drained all of it held a copy
+/// the size of every record beside the segments it was copied from until it ended (fifteen's
+/// cold build bcold47 churned 8 GiB of pack memory in 25 s at a job's answer and was killed
+/// at 84 GiB, 8,752 of 9,911 units).
+#[test]
+fn a_commit_copies_a_bounded_part_of_the_puts_before_it_and_the_next_commits_the_rest() {
+    let n = 100_000;
+    let mut sim = Sim::new(n, quiet());
+    let mut store = open(&mut sim, "store");
+    for at in 0..n {
+        store.put(key(at + 1), Kind::Code, &noise(256, at)).unwrap();
+    }
+    let mut effects = Vec::new();
+    store.flush(&mut effects);
+    let held = pack_memory(&store);
+    // Twice the bound and a chunk: a pack's memory grows by doubling.
+    let most = 2 * (DRAIN_MOST + segment::CHUNK as u64);
+    assert!(held <= most, "the commit holds {held} bytes of pack memory, over {most}, for {n} puts of 256 bytes");
+    drive(&mut sim, &mut store, &mut effects);
+    assert!(store.broken().is_none(), "{:?}", store.broken());
+    assert_eq!(store.own.segment().durable(), n, "every put durable");
+    for at in 0..n {
+        store.loc_of(&key(at + 1));
+    }
+    assert_eq!(bytes_of(&store, &key(n)), Some(noise(256, n - 1)));
+}

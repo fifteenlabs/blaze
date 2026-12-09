@@ -1453,6 +1453,22 @@ impl ItemScope {
         self.macros.iter()
     }
 
+    /// The imports of other scopes `import` of this one imports through, in the type, value and
+    /// macro namespaces: what it names there is that import's binding, not a definition
+    /// (rustc's `NameBindingKind::Import { binding }` of an import). `None` where it names a
+    /// definition, a glob or an extern crate, or nothing.
+    pub fn imported_through(&self, import: ImportId) -> [Option<ImportId>; 3] {
+        let next = |it: Option<&ImportOrDef>| match it {
+            Some(&ImportOrDef::Import(it)) => Some(it),
+            _ => None,
+        };
+        [
+            next(self.use_imports_types.get(&ImportOrExternCrate::Import(import))),
+            next(self.use_imports_values.get(&ImportOrGlob::Import(import))),
+            next(self.use_imports_macros.get(&ImportOrExternCrate::Import(import))),
+        ]
+    }
+
     pub fn fully_resolve_import(&self, db: &Db, mut import: ImportId) -> PerNs {
         let mut res = PerNs::none();
 

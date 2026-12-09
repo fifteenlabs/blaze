@@ -553,6 +553,19 @@ fn impl_rpitit_tys_in<'db>(
         relation.relate(t, i).expect("`Pair` relates as far as both have the same shape");
     }
     let Pair { regions, .. } = relation;
+    // The lifetimes the impl's parameters name once normalized: one of the impl method's that
+    // is not among them was named only in an associated type that normalizes to a type without
+    // it (statig's `&M::Event<'_>`, `M` a concrete machine whose `Event<'_>` is a plain enum).
+    // alloc: per impl method, a few lifetimes
+    let mut signed = Vec::new_in(frame);
+    for ty in impl_sig.inputs().iter() {
+        rustc_type_ir::fold_regions(interner, *ty, |region, _| {
+            if !signed.contains(&region) {
+                signed.push(region);
+            }
+            region
+        });
+    }
 
     // Where an RPITIT sits in the trait's return type, the arguments it has there: the same
     // for every one of `trait_fn`'s, which share the method's generics.
@@ -587,6 +600,7 @@ fn impl_rpitit_tys_in<'db>(
         impl_fn,
         trait_fn,
         regions: &regions,
+        signed: &signed,
         trait_args: trait_args.map_or(&[][..], |it| it.as_slice()),
         identity: identity.as_slice(),
         own_len: trait_args.map_or(0, |it| it.len() - trait_ref.args.len()),
@@ -870,6 +884,8 @@ struct Remap<'db, 'a> {
     impl_fn: FunctionId,
     trait_fn: FunctionId,
     regions: &'a [(Region<'db>, Region<'db>)],
+    /// Every lifetime the impl's normalized parameters name.
+    signed: &'a [Region<'db>],
     /// The arguments of the trait's RPITITs in the trait's signature as instantiated.
     trait_args: &'a [GenericArg<'db>],
     /// The identity arguments of the impl's item: the impl's, then the RPITIT's own.
@@ -993,7 +1009,17 @@ impl<'db> rustc_type_ir::TypeFolder<DbInterner<'db>> for Remap<'db, '_> {
                 // The trait's lifetime at the same place in the signatures; one the impl's
                 // takes at two places is the trait's only if both are the same one.
                 let mut found = self.regions.iter().filter(|(i, _)| *i == region).map(|(_, t)| *t);
-                let Some(first) = found.next() else { return self.uncaptured(region) };
+                let Some(first) = found.next() else {
+                    // One the normalized signature does not name relates to no lifetime of
+                    // the trait's, and nothing constrains it: rustc's region variable for it
+                    // stays unconstrained and resolves to `'static`. The hidden type of an
+                    // `async fn` names it all the same, as its opaque captures every lifetime
+                    // of the method's.
+                    if !self.signed.contains(&region) {
+                        return Region::new_static(self.interner);
+                    }
+                    return self.uncaptured(region);
+                };
                 if found.any(|other| other != first) {
                     return self.uncaptured(region);
                 }

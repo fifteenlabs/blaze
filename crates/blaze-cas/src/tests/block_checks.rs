@@ -568,3 +568,52 @@ fn a_store_with_a_loader_loads_what_is_read_and_again_once_it_is_given_back() {
     }
     drop(driven);
 }
+
+/// A lap of the sweep while a build reads ([`Store::sweep_pool`]) keeps what was read again
+/// since it last came by, and the next lap gives it back; [`Store::evict_pool`] asked for as
+/// much takes it in one call.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[test]
+fn a_sweep_of_the_pool_keeps_what_was_read_again_for_a_lap() {
+    let held = blaze_core::temp::TempDir::for_test("blaze-cas-sweep-");
+    let root = held.path().to_path_buf();
+    let loader = || Loader::Thread { root: root.clone() };
+    {
+        let mut driven = Driven::open_with(&root, loader()).unwrap();
+        for n in 0..5 {
+            driven.store().put(key(n), Kind::Code, &noise(40_000, n)).unwrap();
+        }
+        driven.flush().unwrap();
+    }
+    let mut driven = Driven::open_with(&root, loader()).unwrap();
+    let read_twice = |driven: &mut Driven| {
+        for _ in 0..2 {
+            for n in 0..5 {
+                assert_eq!(bytes_of(driven.store(), &key(n)), Some(noise(40_000, n)));
+            }
+        }
+    };
+    read_twice(&mut driven);
+    // The reads' pins go once their grace has passed (other tests' guards may hold it).
+    for _ in 0..10_000 {
+        driven.store().sweep_pool();
+        if driven.store().pool_census().expect("a pool").pinned == 0 {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    read_twice(&mut driven);
+    let before = driven.store().pool_census().expect("a pool");
+    assert!(before.loaded > 0);
+    let mut freed = 0;
+    for _ in 0..10_000 {
+        if driven.store().pool_census().expect("a pool").pinned == 0 {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    assert_eq!(driven.store().sweep_pool(), 0, "read again since the last lap: kept for this one");
+    freed += driven.store().sweep_pool();
+    assert_eq!(freed, before.loaded, "the next lap gives every page back");
+    drop(driven);
+}

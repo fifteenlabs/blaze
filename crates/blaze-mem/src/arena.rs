@@ -286,6 +286,26 @@ impl<'a> ArenaLocal<'a> {
         self.arena
     }
 
+    /// A bump allocator into `arena` that goes on in `block` past its first `used` bytes: a
+    /// block a local of `arena` gave up with [`ArenaLocal::into_block`], so a later local fills
+    /// its tail instead of taking a block of its own.
+    ///
+    /// # Safety
+    ///
+    /// `block` and `used` are what [`ArenaLocal::into_block`] gave for a local of `arena`, and
+    /// nothing else bumps in `block` from now on (it was handed to this call alone).
+    pub unsafe fn resume(arena: &'a Arena, block: NonNull<u8>, used: usize) -> ArenaLocal<'a> {
+        debug_assert!(used <= BLOCK && (block.as_ptr() as usize).is_multiple_of(BLOCK));
+        ArenaLocal { arena, block: Cell::new(block.as_ptr()), used: Cell::new(used) }
+    }
+
+    /// Gives up this local: the block it bumps in and the bytes of it used, for
+    /// [`ArenaLocal::resume`]; `None` when it took no block. What it allocated stays valid for
+    /// the arena's life.
+    pub fn into_block(self) -> Option<(NonNull<u8>, usize)> {
+        NonNull::new(self.block.get()).map(|block| (block, self.used.get()))
+    }
+
     /// Takes `layout`'s bytes, aligned, for as long as the arena lives.
     #[inline]
     pub fn try_alloc_layout(&self, layout: Layout) -> Result<NonNull<u8>, MemError> {

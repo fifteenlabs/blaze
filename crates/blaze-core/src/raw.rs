@@ -505,6 +505,71 @@ mod unix {
         checked(read)?;
         Ok((info.ri_phys_footprint, info.ri_lifetime_max_phys_footprint))
     }
+
+    /// `pid`'s user and system CPU time, in the units `proc_pid_rusage`'s `RUSAGE_INFO_V2`
+    /// keeps them (Mach time; only compared with itself).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn cpu_units(pid: libc::pid_t) -> io::Result<u64> {
+        // SAFETY: `rusage_info_v2` is a C struct of integers, for which all-zero bytes is a
+        // valid value.
+        let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is a live local of the size `RUSAGE_INFO_V2` names, which the call
+        // writes and does not keep.
+        let read = unsafe {
+            libc::proc_pid_rusage(
+                pid,
+                libc::RUSAGE_INFO_V2,
+                (&raw mut info).cast::<libc::rusage_info_t>(),
+            )
+        };
+        checked(read)?;
+        Ok(info.ri_user_time.saturating_add(info.ri_system_time))
+    }
+
+    /// Every process's id now, into `into` (cleared first): `proc_listallpids`.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn all_pids(into: &mut Vec<libc::pid_t>) -> io::Result<()> {
+        into.clear();
+        // SAFETY: a null buffer asks only how many there are.
+        let count = checked(unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) })?;
+        // Room for those that start between the two calls.
+        let room = usize::try_from(count).unwrap_or(0) + 64;
+        into.resize(room, 0);
+        let bytes = libc::c_int::try_from(room * size_of::<libc::pid_t>()).unwrap_or(libc::c_int::MAX);
+        // SAFETY: `into` holds `room` pids, `bytes` bytes, which the call writes at most.
+        let got = checked(unsafe { libc::proc_listallpids(into.as_mut_ptr().cast(), bytes) })?;
+        into.truncate(usize::try_from(got).unwrap_or(0).min(room));
+        Ok(())
+    }
+
+    /// `pid`'s parent's id: `proc_pidinfo`'s `PROC_PIDTBSDINFO`.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn parent(pid: libc::pid_t) -> io::Result<libc::pid_t> {
+        // SAFETY: `proc_bsdinfo` is a C struct of integers and char arrays, for which all-zero
+        // bytes is a valid value.
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = libc::c_int::try_from(size_of::<libc::proc_bsdinfo>()).unwrap_or(libc::c_int::MAX);
+        // SAFETY: `info` is a live local of `size` bytes, which the call writes at most.
+        let got = unsafe {
+            libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size)
+        };
+        if got != size {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(libc::pid_t::try_from(info.pbi_ppid).unwrap_or(0))
+    }
+
+    /// `pid`'s executable's path, into `into`: `proc_pidpath`.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn path_of(pid: libc::pid_t, into: &mut Vec<u8>) -> io::Result<()> {
+        into.clear();
+        into.resize(libc::PROC_PIDPATHINFO_MAXSIZE as usize, 0);
+        let room = u32::try_from(into.len()).unwrap_or(u32::MAX);
+        // SAFETY: `into` holds `room` bytes, which the call writes at most.
+        let got = checked(unsafe { libc::proc_pidpath(pid, into.as_mut_ptr().cast(), room) })?;
+        into.truncate(usize::try_from(got).unwrap_or(0));
+        Ok(())
+    }
 }
 
 #[cfg(test)]

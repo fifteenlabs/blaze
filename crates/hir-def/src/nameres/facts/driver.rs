@@ -1460,15 +1460,16 @@ extern crate self as me;
     fn round_kinds_progress() {
         let fixture = r#"
 //- /lib.rs
+crate::make!();
 mod m {
     #[macro_export]
     macro_rules! make { () => { pub struct Made; } }
 }
-crate::make!();
 "#;
         let db = fixture_db(fixture);
         // The old loop: `resolve_macros` resolves the path call (`No`), then nothing is left
-        // (`Yes`, no deferred eager call, no attribute).
+        // (`Yes`, no deferred eager call, no attribute). The call is above the macro: one below
+        // it in the root is expanded as it is collected (`case_one_macro_def`).
         assert_eq!(
             round_kinds(&db, db.fetch_test_crate()),
             [RoundKind::Normal, RoundKind::Normal, RoundKind::Final]
@@ -1497,10 +1498,9 @@ outer!();
 "#;
         let db = fixture_db(fixture);
         let krate = db.fetch_test_crate();
-        assert_eq!(
-            round_kinds(&db, krate),
-            [RoundKind::Normal, RoundKind::Normal, RoundKind::Final]
-        );
+        // `outer!` waits for a round; the `$crate::inner!` its expansion makes in the root is
+        // expanded as it is collected (`case_one_macro_def`), so no round is left for it.
+        assert_eq!(round_kinds(&db, krate), [RoundKind::Normal, RoundKind::Final]);
         let def_map = crate_local_def_map(&db, krate).def_map(&db);
         let scope = def_map.module(&db, def_map.root).scope(&db);
         assert_ne!(scope.get(&Name::new_root("Made")), PerNs::none(), "`Made` through the glob");

@@ -231,6 +231,26 @@ impl Query<'_> {
             }
             None => (quote!(), quote!(::core::option::Option::None)),
         };
+        let fetch_call = match &self.options.pass {
+            Some(_) => quote! {
+                let value: &#db_lt #stored_output = #plumbing::fetch_pass::<#query>(
+                    #plumbing::Database::memo(db),
+                    #plumbing::Database::pass(db),
+                    key,
+                    &run,
+                    &recovery,
+                );
+            },
+            None => quote! {
+                let value: &#db_lt #stored_output = #plumbing::fetch::<#query>(
+                    #plumbing::Database::memo(db),
+                    key,
+                    &run,
+                    &recovery,
+                    #image_arg,
+                );
+            },
+        };
 
         quote! {
             #[doc(hidden)]
@@ -331,13 +351,7 @@ impl Query<'_> {
                             #ran
                         };
                         #recovery
-                        let value: &#db_lt #stored_output = #plumbing::fetch::<#query>(
-                            #plumbing::Database::memo(db),
-                            key,
-                            &run,
-                            &recovery,
-                            #image_arg,
-                        );
+                        #fetch_call
                         #loaded
                     }
                 }

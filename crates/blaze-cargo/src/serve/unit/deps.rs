@@ -715,6 +715,110 @@ pub(crate) fn differences(kept: &Kept) -> Result<(), ApiError> {
     Err(ApiError::new(what, None))
 }
 
+/// How long a mid-build store waits for the daemon's loop to commit the images it made before
+/// it serves them from their copies instead ([`Images::commit_made`]).
+const COMMIT_MADE_WITHIN: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// What [`store_finished`] did: the crates whose images it wrote, which the next [`serve`] of
+/// their units reads from them, and those it could not image (each said by `hir_def::deps`'s
+/// store), which stay lowered for the rest of the build.
+pub(crate) struct StoredFinished {
+    pub(crate) written: Vec<CrateKey, Global>,
+    pub(crate) refused: Vec<CrateKey, Global>,
+}
+
+/// Mid-build, the first half of serving `finished` from their images: sealed dependency crates
+/// every unit of which has compiled, whose lowered state (items, bodies, inference, MIR, the
+/// trait solver's and macro expansions' memos) nothing still to compile needs but what their
+/// image holds. Writes the image of each that the job's serves keyed (`kept`) and found none
+/// of, as the build's end would ([`hir_def::deps::store`] over a [`Served`] cut to these
+/// crates), with its impl tables and kept roots beside it; notes them stored in `kept`, so the
+/// build's end writes none again; and forgets what `session` holds of them (their keys, that
+/// the database holds them lowered, the walk), so the next [`serve`] of their units finds
+/// their keys moved and gives each its image in one commit, which makes its arena and every
+/// dependent's again (`hir_def::deps::Lowered`'s R3 note). The puts stay in the session's
+/// store until the build's end hands them to the loop ([`store`]); until then the serve finds
+/// them there ([`Images::made`]).
+///
+/// Called with the front end exclusive, as a write of the job ([`super::UnitWriter`]).
+pub(crate) fn store_finished(
+    lowered: &Lowered,
+    kept: &Kept,
+    session: &mut Session,
+    finished: &[CrateKey],
+) -> Result<StoredFinished, ApiError> {
+    let db = lowered.db();
+    let images = &*session.images;
+    let served = &kept.served;
+    let mut keys = HashMap::new_in(Global);
+    keys.extend(finished.iter().filter_map(|key| served.keys.get(key).map(|image| (*key, *image))));
+    let cut = Served {
+        nonce: served.nonce,
+        keys,
+        hits: served.hits.clone(), // clone: once per mid-build store, the crates read from images
+        stale: Vec::new(),
+        build: served.build,
+        old_layout: Vec::new(),
+        lookups: hir_def::deps::record::Counts::default(),
+        stored: hir_def::deps::StoredOf::default(),
+        withdrawn: Vec::new_in(Global),
+    };
+    let before = images.asked_keys();
+    let stored = lowered
+        .store_deps(&cut, images, hir_def::deps::Which::Sealed)
+        .map_err(super::lower_error)?;
+    served.stored.note(stored.written.iter().copied());
+    let krate_of = |key: CrateKey| {
+        db.crate_at(key).ok_or_else(|| {
+            // alloc: error path
+            ApiError::new(format!("dependency crate key {} names no crate of the front end's database", key.index()), None)
+        })
+    };
+    // alloc: once per mid-build store, one per image written
+    let mut imaged: Vec<(Crate, ContentId), Global> = Vec::with_capacity_in(stored.filed.len(), Global);
+    for (&key, &filed) in &stored.filed {
+        imaged.push((krate_of(key)?, filed));
+    }
+    imaged.sort_unstable_by_key(|(_, filed)| *filed);
+    // As the build's end writes them: impl tables and kept roots, each a crate's own record
+    // keyed over its image; one that does not encode is said, and the crate makes it from its
+    // def map or bodies when served.
+    let untabled = hir_ty::method_resolution::frozen::store(db, &imaged, images)
+        .map_err(|why| ApiError::new(format!("the impl tables of the finished dependency crates: {why}"), None))?;
+    let unrecorded = hir_ty_codegen::v2::kept_record::store(db, &imaged, images)
+        .map_err(|why| ApiError::new(format!("the kept roots of the finished dependency crates: {why}"), None))?;
+    for (krate, why) in untabled.iter().chain(&unrecorded) {
+        tracing::warn!(target: "blaze", krate = %krate.named(db), why = %why, "a finished dependency crate's impl tables or kept roots do not encode");
+    }
+    // What this store asked is what the serve reads before the loop puts it: no other task
+    // asks while the front end is exclusive.
+    images.keep_made(&before);
+    let committed = images.commit_made(COMMIT_MADE_WITHIN);
+    crate::serve::said::logged!(INFO,
+        "blaze serve: a mid-build store's images committed, {:.2} GiB of copies let go",
+        committed as f64 / f64::from(1 << 30)
+    );
+    images.entries_asked_read.store(true, std::sync::atomic::Ordering::Release);
+    for (key, why) in &stored.refused {
+        session.refused.insert(*key, why.to_string());
+    }
+    let mut written = Vec::new_in(Global);
+    written.extend(stored.written.iter().copied());
+    written.sort_unstable();
+    for key in &written {
+        session.keyed.remove(key);
+    }
+    session.lowered.forget(written.iter().copied());
+    session.walked.forget();
+    let mut refused = Vec::new_in(Global);
+    refused.extend(stored.refused.iter().map(|(key, _)| *key));
+    // A finished crate the job's serves never keyed has no image to write: it stays lowered.
+    refused.extend(finished.iter().copied().filter(|key| !served.keys.contains_key(key)));
+    refused.sort_unstable();
+    refused.dedup();
+    Ok(StoredFinished { written, refused })
+}
+
 /// What the build a front end was kept from leaves to keep, written from what `lowered`
 /// computed, as the puts for the loop to make: the images of the crates `kept` keyed and found
 /// none of (a crate whose image would not cover every input is refused by
@@ -1414,7 +1518,7 @@ pub(crate) fn serve_bodies(job: &Job, reader: &super::UnitReader, unit: usize) -
     let _span = span.enter();
     let in_view = |path: &str| job.mounted.in_view(path).map(std::borrow::Cow::into_owned);
     let marks = &job.input.body_marks;
-    let (puts, did) = serve_bodies_of(&reader.front, krate, &in_view, reader.bodies(), marks, &job.input.store)?;
+    let (puts, did) = serve_bodies_of(&reader.front, krate, &in_view, reader.bodies(), marks, &job.input.reads)?;
     record_did(&span, &did);
     Ok(puts)
 }
@@ -1428,22 +1532,25 @@ pub(crate) struct BodyPuts {
     pub(crate) sessions: Vec<(String, blaze_cas::Key)>,
 }
 
-/// [`serve_bodies`] of `krate` of `front`, over `store`, the view's paths given by `in_view`.
+/// [`serve_bodies`] of `krate` of `front`, over the home store of `stores` read directly into the
+/// task's frame (no guard, no pinned page, however long the serve runs), the view's paths given
+/// by `in_view`.
 pub(crate) fn serve_bodies_of(
     front: &Arc<Lowered>,
     krate: Crate,
     in_view: &impl Fn(&str) -> Option<String>,
     sessions: &bodies::Sessions,
     marks: &BTreeMap<String, blaze_cas::Key>,
-    store: &blaze_cas::Reader,
+    stores: &crate::serve::direct::Stores,
 ) -> Result<(BodyPuts, bodies::Did), ApiError> {
     let kernel = bodies::kernel(front_end()?).map_err(body_error)?;
-    let guard = blaze_cas::enter();
-    let reading = blaze_kernel::Reading { reader: store, guard: &guard };
-    let mut overlay = crate::serve::front_carry::Overlay::new(&reading);
-    let (did, saved) =
-        bodies::serve(&kernel, front, krate, in_view, sessions, marks, &mut overlay).map_err(body_error)?;
-    Ok((BodyPuts { puts: overlay.into_puts(), sessions: saved.into_iter().collect() }, did))
+    blaze_mem::frame::current(|frame| {
+        let reading = crate::serve::direct::DirectReading::new(stores, crate::serve::direct::Which::Home, frame);
+        let mut overlay = crate::serve::front_carry::Overlay::new(&reading);
+        let (did, saved) =
+            bodies::serve(&kernel, front, krate, in_view, sessions, marks, &mut overlay).map_err(body_error)?;
+        Ok((BodyPuts { puts: overlay.into_puts(), sessions: saved.into_iter().collect() }, did))
+    })
 }
 
 /// Keeps, as kernel entries, every body's inference, owner's MIR and silent borrow check the
@@ -1479,26 +1586,27 @@ pub(crate) fn keep_bodies(
     );
     let _span = span.enter();
     let in_view = |path: &str| job.mounted.in_view(path).map(std::borrow::Cow::into_owned);
-    let (puts, did) = keep_bodies_of(&reader.front, &in_view, reader.bodies(), &job.input.store, served)?;
+    let (puts, did) = keep_bodies_of(&reader.front, &in_view, reader.bodies(), &job.input.reads, served)?;
     record_did(&span, &did);
     Ok(puts)
 }
 
-/// [`keep_bodies`] of `front`, over `store` and the puts `served` not in it yet, the view's paths
-/// given by `in_view`.
+/// [`keep_bodies`] of `front`, over the home store of `stores` (read as [`serve_bodies_of`] reads
+/// it) and the puts `served` not in it yet, the view's paths given by `in_view`.
 pub(crate) fn keep_bodies_of(
     front: &Arc<Lowered>,
     in_view: &impl Fn(&str) -> Option<String>,
     sessions: &bodies::Sessions,
-    store: &blaze_cas::Reader,
+    stores: &crate::serve::direct::Stores,
     served: Vec<Put>,
 ) -> Result<(BodyPuts, bodies::Did), ApiError> {
     let kernel = bodies::kernel(front_end()?).map_err(body_error)?;
-    let guard = blaze_cas::enter();
-    let reading = blaze_kernel::Reading { reader: store, guard: &guard };
-    let mut overlay = crate::serve::front_carry::Overlay::seeded(&reading, served);
-    let (did, sessions) = bodies::keep(&kernel, front, in_view, sessions, &mut overlay).map_err(body_error)?;
-    Ok((BodyPuts { puts: overlay.into_puts(), sessions }, did))
+    blaze_mem::frame::current(|frame| {
+        let reading = crate::serve::direct::DirectReading::new(stores, crate::serve::direct::Which::Home, frame);
+        let mut overlay = crate::serve::front_carry::Overlay::seeded(&reading, served);
+        let (did, sessions) = bodies::keep(&kernel, front, in_view, sessions, &mut overlay).map_err(body_error)?;
+        Ok((BodyPuts { puts: overlay.into_puts(), sessions }, did))
+    })
 }
 
 fn body_error(error: impl std::fmt::Display) -> ApiError {
@@ -1575,6 +1683,21 @@ struct Images {
     /// from `puts`: an entry is kept by whichever query made it, during a serve or a build's
     /// tasks, and every task asks into it at once.
     entries: Asked,
+    /// The values a mid-build store of finished crates made ([`store_finished`]): their
+    /// images, def map pages, read-filing slots, impl tables and kept roots, moved out of
+    /// `puts` into the one aligned copy that the serve right after it reads before the loop
+    /// has put them ([`Images::made`]) and that the build's end puts ([`Images::take_puts`]).
+    /// Only these: the goal and item stores' flushes place shapes against what they placed
+    /// themselves and never see an ask of another flush (`goal_store::slots`).
+    ///
+    /// One copy: until 2026-11-24 the bytes stayed in `puts` for the build's end and every read
+    /// of one made an aligned copy of its own, so each image a swap wrote was held twice for
+    /// the rest of the build (bcold60: 2.23 GiB written, 2.33 GiB of copies served, 8,115
+    /// units in).
+    made: SharedByHash<ContentId, ImageBuf>,
+    /// Whether a get of an entry reads `entries` first: set by the first mid-build store of
+    /// finished crates, whose served crates read their items' entries from what was asked.
+    entries_asked_read: std::sync::atomic::AtomicBool,
 }
 
 /// Values asked to be kept since the last take ([`Images::puts`], [`Images::entries`]), by
@@ -1614,6 +1737,12 @@ struct Asked {
 const NO_SET: ContentId = ContentId([0; 32]);
 
 impl Asked {
+    /// `with` of the bytes asked under `key` since the last take, `None` when none were: what a
+    /// read of a value the loop has not put yet finds ([`Images::get`]).
+    fn with<T>(&self, key: &ContentId, with: impl FnOnce(&[u8]) -> T) -> Option<T> {
+        self.by_key.pin().get(key).map(|(_, bytes)| with(bytes))
+    }
+
     /// [`Asked::ask_in`] in no set: the tests' ask of a value of no file.
     #[cfg(test)]
     fn ask(&self, key: ContentId, value: std::borrow::Cow<'_, [u8]>) -> Result<(), Unkept> {
@@ -1719,12 +1848,118 @@ impl Images {
         stores: Arc<crate::serve::direct::Stores>,
         macros: Arc<blaze_macro_eval::Macros>,
     ) -> Images {
-        Images { store, stores, macros, puts: Asked::default(), entries: Asked::default() }
+        Images {
+            store,
+            stores,
+            macros,
+            puts: Asked::default(),
+            entries: Asked::default(),
+            made: SharedByHash::default(),
+            entries_asked_read: std::sync::atomic::AtomicBool::new(false),
+        }
     }
 
-    /// What it was asked to keep since the last take, sorted by key ([`Asked::take`]).
+    /// The value a mid-build store of finished crates asked under `key` ([`Images::made`]),
+    /// not taken yet, as the one aligned copy every database that reads it shares (an image's
+    /// parts are read in place at `ALIGN`): what [`ImageStore::get`] and [`ImageStore::pages`]
+    /// find before the loop has put it. `None` for any other key, and for one the build's end
+    /// took (the store has it then, or the loop is putting it: a serve that misses it resolves
+    /// the crate again).
+    fn made(&self, key: &ContentId) -> Option<ImageBuf> {
+        self.made.pin().get(key).cloned()
+    }
+
+    /// Moves each value asked into `puts` since `before` was listed into `made`, as one
+    /// aligned copy: what a mid-build store of finished crates made ([`store_finished`]).
+    fn keep_made(&self, before: &HashSet<ContentId, Global>) {
+        let asked = self.puts.by_key.pin();
+        let made = self.made.pin();
+        // alloc: once per mid-build store, a key per value it made
+        let keys: Vec<ContentId> = asked.keys().filter(|key| !before.contains(*key)).copied().collect();
+        for key in keys {
+            let Some((_, bytes)) = asked.remove(&key) else { continue };
+            // alloc: the aligned copy of a record a mid-build store made, its one copy until
+            // the build's end puts it
+            let held = Arc::new(InStore::Copied(blaze_format::Aligned::copy_from(bytes))) as ImageBuf;
+            made.insert(key, held);
+        }
+    }
+
+    /// Puts every value a mid-build store made ([`Images::made`]) into the home store through
+    /// the process's handle, asks the daemon's loop for a commit ([`blaze_cas::Handle::ask_commit`])
+    /// and waits up to `within` for it to make them durable; then lets go of the made copies,
+    /// so the serve right after reads each from its pack, mapped ([`InStore::of`]), as a later
+    /// build would. The home is where the build's end put them ([`store`]: mid-build crates are
+    /// not among its layered ones). Gives the bytes let go: none with no handle installed, with
+    /// reads lent to the tasks in line (the simulation, whose loop does not turn while this
+    /// waits), when the store refuses a value (the build's end says it), or when the wait runs
+    /// out; then the copies stay, read as before.
+    ///
+    /// Held, the copies were 2.44 GiB of fifteen's cold build's heap when it was killed at 84 GiB
+    /// (bcold66, three swaps): an arena served from a copy holds it for the rest of the build.
+    fn commit_made(&self, within: std::time::Duration) -> usize {
+        let Some(handle) = blaze_cas::Handle::installed() else { return 0 };
+        if !matches!(self.stores.reads(), crate::serve::direct::Reads::Native { .. }) {
+            return 0;
+        }
+        let made = self.made.pin();
+        // alloc: once per mid-build store, a key per value it made
+        let keys: Vec<ContentId> = made.keys().copied().collect();
+        let mut tickets = blaze_cas::Tickets::default();
+        let mut bytes = 0;
+        for key in &keys {
+            let Some(held) = made.get(key) else { continue };
+            match handle.put(Key(*key), Kind::Query, held.bytes()) {
+                Ok(ticket) => tickets.add(ticket),
+                Err(_) => return 0,
+            }
+            bytes += held.bytes().len();
+        }
+        let span = tracing::info_span!(target: "blaze", "a swap's images committed", values = keys.len(), bytes).entered();
+        let deadline = blaze_profile::clock::mono_ns() + within.as_nanos() as i64;
+        while tickets.pending(|ticket| handle.durable(ticket)).is_some() {
+            if blaze_profile::clock::mono_ns() >= deadline {
+                tracing::warn!(target: "blaze", bytes, "a swap's images were not made durable in time: their copies stay");
+                return 0;
+            }
+            // Asked again each look: a commit under way when it was first asked may not take them.
+            handle.ask_commit();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        drop(span);
+        for key in &keys {
+            made.remove(key);
+        }
+        bytes
+    }
+
+    /// The keys asked into `puts` since the last take.
+    fn asked_keys(&self) -> HashSet<ContentId, Global> {
+        let asked = self.puts.by_key.pin();
+        // alloc: once per mid-build store, a key per value asked
+        let mut keys = HashSet::new_in(Global);
+        keys.extend(asked.keys().copied());
+        keys
+    }
+
+    /// What it was asked to keep since the last take, and what a mid-build store made
+    /// ([`Images::made`]), sorted by key ([`Asked::take`]: every put is asked in no set).
     fn take_puts(&self) -> Vec<Put> {
-        self.puts.take()
+        let mut puts = self.puts.take();
+        let made = self.made.pin();
+        // alloc: once a take, a key per value a mid-build store made
+        let mut keys: Vec<ContentId> = made.keys().copied().collect();
+        if keys.is_empty() {
+            return puts;
+        }
+        keys.sort_unstable();
+        for key in keys {
+            let Some(held) = made.remove(&key) else { continue };
+            // alloc: the value's bytes, until the loop writes them
+            puts.push(Put { key: Key(key), kind: Kind::Query, bytes: held.bytes().to_vec() });
+        }
+        puts.sort_unstable_by_key(|put| put.key.0);
+        puts
     }
 
     /// The per-item entries it was asked to keep since the last take, sorted by set and key
@@ -1744,6 +1979,12 @@ impl Images {
     fn ask(&self, into: &Asked, set: ContentId, key: ContentId, value: std::borrow::Cow<'_, [u8]>) -> Result<(), Unkept> {
         if self.held(key, &value)? {
             return Ok(());
+        }
+        // A value a mid-build store made is kept in `made` until the build's end puts it.
+        if std::ptr::eq(into, &self.puts)
+            && let Some(made) = self.made.pin().get(&key)
+        {
+            return same(key, made.bytes(), &value);
         }
         into.ask_in(set, key, value)
     }
@@ -1771,10 +2012,14 @@ impl Images {
 /// query's record. An entry is found by its key alone, so one whose set moved is found as
 /// before; a put's `set` only orders the take, so a file's entries lie together on disk.
 ///
-/// As a get of an image, a get does not read the puts asked and not yet written: an entry
-/// asked twice before the store that writes it is made twice, to the same bytes
-/// (`Images::ask` checks). Entries are asked into a list of their own (`Images::entries`),
-/// which [`store`] takes once a build.
+/// Once a mid-build store has served crates from images written moments before
+/// ([`store_finished`], `Images::entries_asked_read`), a get reads the entries asked and not
+/// yet written first, so such a crate reads its items' entries before the build's end hands
+/// them to the loop: equal keys are equal bytes (`entries`' invariant), so what is found is
+/// what the store will hold. Before that, as a get of an image, a get does not read the puts
+/// asked and not yet written: an entry asked twice before the store that writes it is made
+/// twice, to the same bytes (`Images::ask` checks). Entries are asked into a list of their
+/// own (`Images::entries`), which [`store`] takes once a build.
 impl hir_def::nameres::frozen::entries::Entries for Images {
     // dyn: hir-def's reader of one entry, once per read
     fn get(
@@ -1784,6 +2029,11 @@ impl hir_def::nameres::frozen::entries::Entries for Images {
         with: &mut dyn FnMut(&[u8]),
     ) -> Result<bool, String> {
         use crate::serve::direct::{self, Which};
+        if self.entries_asked_read.load(std::sync::atomic::Ordering::Acquire)
+            && self.entries.with(key, |bytes| with(bytes)).is_some()
+        {
+            return Ok(true);
+        }
         // One direct read into the task's frame, handed to `with` in the scope.
         blaze_mem::frame::current(|frame| match direct::value(&self.stores, Which::Home, &Key(*key), frame) {
             Ok(Some(entry)) => {
@@ -2003,6 +2253,10 @@ impl hir_def::deps::PageSource for PagedRecord {
 impl ImageStore for Images {
     // dyn: hir-def's holder of one record, once per crate per front end
     fn pages(&self, key: &ContentId) -> Result<Option<Arc<dyn hir_def::deps::PageSource>>, String> {
+        // Made mid-build and not put yet: held whole ([`Images::made`]).
+        if let Some(made) = self.made(key) {
+            return Ok(hir_def::deps::whole_pages(Some(made), Global));
+        }
         // The keep first, so the collector takes nothing between the lookup and the read.
         let kept = self.store.keep(Key(*key));
         // The record mapped or read once, verified against its content hash as it is: every
@@ -2013,6 +2267,9 @@ impl ImageStore for Images {
     }
 
     fn get(&self, key: &ContentId) -> Result<Option<ImageBuf>, String> {
+        if let Some(made) = self.made(key) {
+            return Ok(Some(made));
+        }
         // dyn: hir-def's holder of one image, once per crate per front end
         Ok(InStore::of(&self.stores, Key(*key))?.map(|held| Arc::new(held) as ImageBuf))
     }

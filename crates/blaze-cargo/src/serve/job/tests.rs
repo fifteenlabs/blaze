@@ -36,6 +36,7 @@ fn setup(runs: u64, runs_end: u64) -> Setup {
         slots: "/s/slots".into(),
         premises: crate::serve::daemon::Premises { engine: "/s/blaze-engine".into(), library: None },
         stores: stores(),
+        memory: 32 << 30,
     }
 }
 
@@ -249,9 +250,28 @@ fn a_fetchs_key_is_its_source() {
 
 #[test]
 fn only_a_checkouts_last_plan_and_front_end_are_kept() {
-    assert!(lasting("/v", "/home/u/w"));
-    assert!(lasting("/v", "/very/w"), "a directory beside the views' is a checkout's");
-    assert!(!lasting("/v", "/v/0123abcd"), "an agent's view is placed once");
+    assert!(lasting("/v", [], "/home/u/w"));
+    assert!(lasting("/v", [], "/very/w"), "a directory beside the views' is a checkout's");
+    assert!(!lasting("/v", [], "/v/0123abcd"), "an agent's view is placed once");
+}
+
+/// A nested `cargo build` a build script runs is of a workspace the script wrote into its
+/// `OUT_DIR`, inside the outer build's build directory (cubeb-sys' CMake building
+/// cubeb-coreaudio-rs in `<builds>/<ws>/debug/build/cubeb-sys/<hash>/out`): no checkout, so its
+/// front end and plan are let go when it ends, not kept beside the outer build's for the
+/// daemon's life. Without the outputs, a nested root was lasting.
+#[test]
+fn a_nested_build_of_a_workspace_in_a_build_dir_keeps_no_front_end() {
+    let outputs = ["/h/build/ws-1a2b", "/h/build/ws-1a2b", "", "/home/u/w/target"];
+    let nested = "/h/build/ws-1a2b/debug/build/cubeb-sys/605049dce07907cb/out/libcubeb/src/rs";
+    assert!(!lasting("/v", outputs, nested), "a workspace in a build dir is a nested build's");
+    assert!(
+        !lasting("/v", outputs, "/home/u/w/target/debug/build/x/1/out/rs"),
+        "a workspace in a target dir a checkout names is a nested build's too"
+    );
+    assert!(lasting("/v", outputs, "/home/u/w"), "the checkout whose target dir it is lasts");
+    assert!(lasting("/v", outputs, "/h/build/ws-1a2bc"), "a sibling of a build dir is not in it");
+    assert!(lasting("/v", [""], "/home/u/w"), "an empty directory holds nothing");
 }
 
 #[test]
@@ -508,7 +528,7 @@ fn an_answered_jobs_placement_is_its_settlings_and_keeps_its_path_busy() {
 
 #[test]
 fn an_output_path_is_interned_once_and_found_among_its_units_outputs() {
-    let mut paths = Paths::<Real>::new();
+    let mut paths = Paths::<Real>::new(1 << 30);
     let a = paths.intern("/w/target/debug/a");
     let b = paths.intern("/w/target/debug/b");
     assert_eq!(paths.intern("/w/target/debug/a"), a);

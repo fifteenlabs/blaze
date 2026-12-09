@@ -2295,6 +2295,8 @@ mod weak_names;
 
 mod macho_unwind;
 
+mod staticlib;
+
 mod premap;
 
 mod sanitize;

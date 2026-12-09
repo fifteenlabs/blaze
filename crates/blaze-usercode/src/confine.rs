@@ -52,12 +52,16 @@ pub const GIVEN: &str = "__BLAZE_SANDBOX_GIVEN";
 /// read of its name, which is traced. The set is what programs a build script runs take from
 /// their environment without a script naming it: where programs and the user's files are,
 /// the locale and time zone, the C toolchain's and its build tools' own variables, cargo's
-/// and rustc's, and a nix shell's compiler wrapper's. Sorted, for [`walk_sees`].
+/// and rustc's, blaze's home (a script's `cargo` is blaze), and a nix shell's compiler
+/// wrapper's. Sorted, for [`walk_sees`].
 pub const WALK_NAMES: &[&str] = &[
     "AR",
     "ARFLAGS",
     "AS",
     "ASFLAGS",
+    // Where the daemon that runs the script listens, which a `cargo` the script runs is
+    // blaze asking (`blaze-cargo`'s `script::reaching_blaze`).
+    "BLAZE_HOME",
     "CC",
     "CCC_OVERRIDE_OPTIONS",
     "CFLAGS",

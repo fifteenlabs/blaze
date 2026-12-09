@@ -313,6 +313,14 @@ const READER_SYM: u32 = 0b01 << 30;
 const RECOVERED_SYM: u32 = 0b11 << 30;
 /// Names one generation of the readers' table holds: its index bits.
 const READER_GENERATION: usize = (1 << 24) - 1;
+/// The bytes one generation of the readers' table holds at most ([`Table::bytes`]): past them
+/// the next new name starts a generation, as past [`READER_GENERATION`] names. A name a reader
+/// gives is a span field's text (a query key, an instance), nearly all of them seen once, so
+/// without this a generation held 16 M texts before it moved on: 6.3 GiB of a daemon's heap
+/// 16 minutes into fifteen's cold build, and growing. Two generations are held, and a read's
+/// rows are written within [`crate::history::EVERY`] of being read, well before this many
+/// bytes of new names arrive.
+const READER_GENERATION_BYTES: usize = 256 << 20;
 /// The epochs a reader's sym can say: bits 24..30.
 const READER_EPOCHS: u32 = 1 << 6;
 
@@ -323,6 +331,8 @@ const READER_EPOCHS: u32 = 1 << 6;
 struct Table {
     ids: HashMap<std::sync::Arc<str>, Sym, Global>,
     names: Vec<std::sync::Arc<str>>,
+    /// The heap the names hold: each text, and a name's share of `ids` and `names`.
+    bytes: usize,
 }
 
 impl Table {
@@ -339,6 +349,7 @@ impl Table {
     }
 
     fn add_arc(&mut self, base: u32, name: std::sync::Arc<str>) -> Sym {
+        self.bytes += name.len() + NAME_BYTES;
         self.names.push(name.clone());
         let id = base | self.names.len() as u32;
         self.ids.insert(name, id);
@@ -370,6 +381,13 @@ pub(crate) fn intern_kept(name: &str) -> Sym {
     id
 }
 
+/// The heap a name of a [`Table`] holds besides its text: the `Arc`'s counts, its slot in
+/// `names` and its entry in `ids` (key, sym and control byte).
+const NAME_BYTES: usize = 2 * size_of::<usize>()
+    + 2 * size_of::<std::sync::Arc<str>>()
+    + size_of::<Sym>()
+    + 1;
+
 /// One generation and the one before of the names readers give: a name read again after its
 /// generation moved on is given a number of the current one, so a name in use outlives the
 /// generation it was first given in; one in neither reads as none.
@@ -389,10 +407,15 @@ impl ReadTable {
     /// from a ring is borrowed from the readers' definitions until here
     /// ([`names::Streams::resolve_str`]).
     fn sym_of(&mut self, text: &str) -> Sym {
+        self.sym_within(text, READER_GENERATION_BYTES)
+    }
+
+    /// [`ReadTable::sym_of`], a generation holding at most `bytes_max` bytes.
+    fn sym_within(&mut self, text: &str, bytes_max: usize) -> Sym {
         if let Some(&id) = self.current.ids.get(text) {
             return id;
         }
-        if self.current.names.len() >= READER_GENERATION {
+        if self.current.names.len() >= READER_GENERATION || self.current.bytes >= bytes_max {
             self.previous = std::mem::take(&mut self.current);
             self.epoch = (self.epoch + 1) % READER_EPOCHS;
         }
@@ -5156,6 +5179,27 @@ mod tests {
             Duration::from_secs(10),
             || !ring.live.load(Ordering::Acquire) || ring.lease.load(Ordering::Relaxed) != lease,
         );
+    }
+
+    /// Texts each read once (span fields: keys, instances) past a generation's bytes: the
+    /// table holds two generations' bytes at most, not every text ever read, and a text read
+    /// again after its generation moved on is given a sym of the current one that reads back.
+    #[test]
+    fn the_readers_names_hold_two_generations_of_bytes_however_many_texts_are_read() {
+        const BOUND: usize = 64 << 10;
+        let mut table = ReadTable::default();
+        let first = table.sym_within("a text read again", BOUND);
+        let mut last = 0;
+        for i in 0..20_000 {
+            last = table.sym_within(&format!("a key read once {i:>64}"), BOUND);
+            let held = table.current.bytes + table.previous.bytes;
+            assert!(held <= 2 * BOUND + 128 + NAME_BYTES, "{held} bytes held after {i} texts");
+        }
+        assert_eq!(table.get(last).map(|it| &**it), Some(&*format!("a key read once {:>64}", 19_999)));
+        assert_eq!(table.get(first), None, "a name of a generation let go reads as none");
+        let again = table.sym_within("a text read again", BOUND);
+        assert_ne!(again, first);
+        assert_eq!(table.get(again).map(|it| &**it), Some("a text read again"));
     }
 
     #[test]

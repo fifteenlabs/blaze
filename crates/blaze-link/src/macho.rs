@@ -579,7 +579,7 @@ pub(super) fn classify(segment: &str, section: &str, flags: u32) -> Result<Secti
 }
 
 /// `S_*` of a section type as an assembler's `.section` and rustc's `#[link_section]` name it.
-fn section_type(name: &str) -> Option<u32> {
+pub(crate) fn section_type(name: &str) -> Option<u32> {
     Some(match name {
         "regular" => macho::S_REGULAR.to_flags().0,
         "zerofill" => macho::S_ZEROFILL.to_flags().0,
@@ -606,7 +606,7 @@ fn section_type(name: &str) -> Option<u32> {
     })
 }
 
-fn section_attribute(name: &str) -> Option<u32> {
+pub(crate) fn section_attribute(name: &str) -> Option<u32> {
     Some(match name {
         "pure_instructions" => macho::S_ATTR_PURE_INSTRUCTIONS.0,
         "no_toc" => macho::S_ATTR_NO_TOC.0,

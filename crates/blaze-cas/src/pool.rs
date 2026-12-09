@@ -1364,6 +1364,9 @@ pub(crate) struct Reading {
     asked: Option<Asked>,
     /// Waits and spins so far: at [`WAITS_MOST`] it is starved.
     waits: u32,
+    /// The page and version it last spun on while the sweep gave the page back: spins on one
+    /// eviction count once, as the sweep's batch ends in its own time ([`State::Evicting`]).
+    evicting: Option<(u64, u64)>,
     /// The page it last waited for a prefetch's load of: its pin of it, if it is the page's
     /// first, is a late hit.
     late: Option<u64>,
@@ -1400,7 +1403,7 @@ pub(crate) enum ReadStep<G: Give, P: Deref<Target = Pool<G>>> {
 impl Reading {
     /// A read of the `len` (at least one) bytes at the pool's byte `at`.
     pub(crate) fn new(at: u64, len: u64) -> Reading {
-        Reading { at, len, run: Run::of(at, len), pinned: 0, slot: None, asked: None, waits: 0, late: None, prefetched: 0 }
+        Reading { at, len, run: Run::of(at, len), pinned: 0, slot: None, asked: None, waits: 0, evicting: None, late: None, prefetched: 0 }
     }
 
     pub(crate) fn run(&self) -> Run {
@@ -1559,7 +1562,19 @@ impl Reading {
                     self.asked = Some(Asked { from: self.pinned, pages: claimed, ended: None });
                     return ReadStep::Ask(Load { slot, first: page, pages: claimed });
                 }
-                State::Evicting => return self.waited(pool, page, ReadStep::Spin { page }),
+                // One eviction is one wait however many spins it takes: a batch of the sweep is
+                // a call to the kernel for up to `evict::BATCH` pages, and a reader spinning on
+                // one of them counted each spin, so a sweep of a few GiB a second (the daemon's
+                // pool give-back) starved readers within one batch, and their records were
+                // said corrupt (fifteen's cold build, bcold71: "evicted as fast as it is loaded").
+                State::Evicting => {
+                    let seen = Some((page, word.version()));
+                    if self.evicting == seen {
+                        return ReadStep::Spin { page };
+                    }
+                    self.evicting = seen;
+                    return self.waited(pool, page, ReadStep::Spin { page });
+                }
                 State::Corrupt => return self.fail(pool, PoolError::Corrupt { page }),
                 State::Abandoned => return self.fail(pool, PoolError::Abandoned { page }),
             }

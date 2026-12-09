@@ -401,7 +401,7 @@ fn write_shape(db: &Db, adt: AdtId, out: &mut Hasher) {
     };
 }
 
-#[blaze_memo::tracked(returns(ref), owns, cycle_result = fact_cycle)]
+#[blaze_memo::tracked(returns(ref), owns, pass, cycle_result = fact_cycle)]
 fn fact(db: &Db, ty: StoredTy, env: StoredParamEnvAndCrate) -> Result<ContentId, Unshared> {
     let cx = Cx::new(db, env);
     let mut out = Hasher::new(FACT_DOMAIN);

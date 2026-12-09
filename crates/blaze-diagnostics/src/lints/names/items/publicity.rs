@@ -7,7 +7,10 @@
 //! modules': its own `pub` and what its module is, and a module another crate can name through
 //! a `use` (`pub use lock::lot;` of a private `lock`) is one its `pub use`s are reachable in, as
 //! rustc's import takes its module's effective visibility. A `pub use` in a private module that
-//! only another `use` re-exports is still taken as its module leaves it.
+//! another crate's path reaches through a `pub use` of what it imports (`pub use acp::AgentId;`
+//! of a public module, over the private `acp`'s `pub use agent::AgentId;`) is reachable as that
+//! one is: rustc raises every import of a chain (`update_decl_chain`), and so does
+//! [`Effective`]. fifteen-core's `#![deny(unreachable_pub)]` was 46 errors of such imports.
 //!
 //! A function that is a proc macro's entry (`#[proc_macro]`, `#[proc_macro_derive]`,
 //! `#[proc_macro_attribute]`) is what the crate exports, and the compiler requires it `pub`:
@@ -44,7 +47,9 @@ pub(super) fn item<'db>(cx: &Cx<'_, 'db>, item: &Item<'db>, effective: &Effectiv
         ast::Item::Use(_) | ast::Item::ExternCrate(_) => {
             let restricted = visibility::restricted_to(cx, item);
             let module = Def::Item(hir::ModuleDef::Module(item.module));
-            let reachable = restricted.is_none() || effective.is_exported(module);
+            let reachable = restricted.is_none()
+                || effective.is_exported(module)
+                || use_of(cx, item).is_some_and(|it| effective.is_exported(Def::Use(it)));
             (item.in_body.is_none() && reachable, Some(restricted))
         }
         _ => match visibility::def(cx, item) {
@@ -99,6 +104,19 @@ pub(super) fn item<'db>(cx: &Cx<'_, 'db>, item: &Item<'db>, effective: &Effectiv
             Found::lint(diag, Phase::Late, at)
         })
         .collect() // alloc: the lints that fire, returned
+}
+
+/// The `use` `item` is, from its module's scope.
+fn use_of(cx: &Cx<'_, '_>, item: &Item<'_>) -> Option<hir_def::UseId> {
+    use hir_def::Lookup as _;
+    let db = cx.db;
+    let ptr = item.ptr();
+    let module = hir_def::ModuleId::from(item.module);
+    let scope = module.def_map(db).module(db, module).scope(db);
+    scope.use_decls().find(|&it| {
+        let id = it.lookup(db).id;
+        id.file_id == ptr.file_id && id.erase().to_ptr(db) == ptr.value
+    })
 }
 
 /// Whether `node` is a function a proc-macro crate exports as a macro.

@@ -1350,6 +1350,7 @@ dependencies = [
  "crossbeam-queue",
  "expect-test",
  "libc",
+ "papaya",
  "serde",
  "serde_json",
  "stdx",
@@ -1679,6 +1680,7 @@ dependencies = [
 name = "blaze-link"
 version = "0.0.0"
 dependencies = [
+ "ar_archive_writer",
  "blaze-alloc-count",
  "blaze-bytes",
  "blaze-codegen",
@@ -4240,6 +4242,7 @@ dependencies = [
  "blaze-codegen-code",
  "blaze-core",
  "blaze-format",
+ "blaze-graph",
  "blaze-hash",
  "blaze-ids",
  "blaze-item-hash",
@@ -4257,6 +4260,7 @@ dependencies = [
  "cranelift-frontend",
  "cranelift-module",
  "cranelift-object",
+ "crossbeam-channel",
  "either",
  "hashbrown 0.17.1",
  "hir",
@@ -6388,8 +6392,6 @@ dependencies = [
 [[package]]
 name = "seize"
 version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b55fb86dfd3a2f5f76ea78310a88f96c4ea21a3031f8d212443d56123fd0521"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",

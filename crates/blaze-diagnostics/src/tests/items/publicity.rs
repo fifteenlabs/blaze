@@ -40,3 +40,47 @@ fn a_use_in_a_module_reached_through_a_use_is_reachable() {
         ],
     );
 }
+
+/// fifteen-core's `services`: a public module re-exports, by `pub use acp::AgentId`, what the
+/// private `acp` imports by its own `pub use agent::AgentId`. The inner `use` is reachable
+/// through the outer one, as every `use` of a longer chain is (rustc's `update_decl_chain`);
+/// a `pub use` of the same private module that nothing re-exports is not.
+const CHAINED: &str = r#"#![crate_type = "lib"]
+#![deny(unreachable_pub)]
+
+pub mod services {
+    mod acp {
+        mod agent {
+            pub struct AgentId;
+            pub struct Other;
+        }
+        pub use agent::AgentId;
+        pub use agent::Other;
+    }
+    pub use acp::AgentId;
+}
+
+mod a {
+    mod b {
+        mod c {
+            pub struct X;
+        }
+        pub use c::X;
+    }
+    pub use b::X;
+}
+pub use a::X;
+"#;
+
+#[test]
+fn a_use_another_crate_reaches_through_a_chain_of_uses_is_reachable() {
+    let stderr = super::ui_core("chained.rs", "2021", "sized", CHAINED);
+    // `Other` (line 8) and its `pub use` (line 11) alone are unreachable.
+    assert_reports(
+        &stderr,
+        &[
+            error(8, &["unreachable `pub` item", "pub(super)"]),
+            error(11, &["unreachable `pub` item", "pub(super)"]),
+        ],
+    );
+}

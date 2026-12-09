@@ -59,7 +59,7 @@ use std::{
     },
 };
 
-use base_db::{Crate, Db, Nonce, ProcMacroLoadingError};
+use base_db::{Crate, CrateKey, Db, Nonce, ProcMacroLoadingError};
 use blaze_graph::Key;
 use blaze_hash::SharedMap;
 use blaze_ids::ContentId;
@@ -178,7 +178,9 @@ impl fmt::Debug for Macros {
 struct Library {
     /// The daemon's, which says where this crate's expansions are kept.
     macros: Arc<Macros>,
-    krate: Crate,
+    /// The crate, by its key: an id of it would die with its arena, which a write to the crate
+    /// (its expanders given among them) drops, while the library is kept across snapshots.
+    krate: CrateKey,
     /// The crate's name, as an error about one of its macros says it.
     name: Box<str>,
     toolchain: ContentId,
@@ -195,12 +197,12 @@ struct Library {
     seen: verdicts::Seen,
     /// Each calling crate's session: its calls run in order, each that runs from its state or
     /// changes it holding its turn in [`Library::turns`].
-    sessions: SharedMap<Crate, Arc<SessionOf>>,
+    sessions: SharedMap<CrateKey, Arc<SessionOf>>,
     /// The turns of its sessions ([`crate::turn`]): scheduler holds, so a call waiting for one
     /// holds no thread while the call holding it runs its macro.
     turns: Turns,
     /// Each calling crate's roots as its expansions are kept against them ([`Library::kept_roots`]).
-    kept_roots: SharedMap<Crate, Arc<KeptRoots>>,
+    kept_roots: SharedMap<CrateKey, Arc<KeptRoots>>,
     /// For a crate that settles, the settled state its sessions' first calls left, the first
     /// seen since it loaded ([`Evaluated::same_from_either_state`]): another first call that
     /// leaves another state shows the state depends on which call ran first.
@@ -285,11 +287,45 @@ impl Library {
 }
 
 /// The settled state of a crate that settles: its digest ([`start_digest`]), and the statics,
-/// of the database `at` (a static's ID is of its database), to run a call from it.
+/// first left in the database `at`, to run a call from it. Each static by its item key: the
+/// library outlives the snapshot that settled it, and an id of a static dies with its crate's
+/// arena, which a write to the crate renews; a run from it finds each in the snapshot asking
+/// ([`Settled::in_snapshot`]).
 struct Settled {
     digest: ContentId,
     at: Nonce,
-    statics: Vec<(StaticId, Vec<u8>)>,
+    statics: Vec<(blaze_items::ItemKey, Vec<u8>)>,
+}
+
+impl Settled {
+    /// `statics`, as a run in `db` left them, held by their keys.
+    fn keyed(db: &Db, statics: &[(StaticId, Vec<u8>)]) -> Vec<(blaze_items::ItemKey, Vec<u8>)> {
+        statics
+            .iter()
+            .map(|(id, bytes)| {
+                // clone: a settled static's bytes, kept once a library
+                (blaze_items::item_key(db, blaze_items::ItemId::Static(*id)), bytes.clone())
+            })
+            .collect() // alloc: once a library, the settled state
+    }
+
+    /// `keyed`, a settled state's statics, as `db`'s snapshot has them, or `None` where the
+    /// snapshot has no static of one of their keys.
+    fn in_snapshot(
+        db: &Db,
+        keyed: &[(blaze_items::ItemKey, Vec<u8>)],
+    ) -> Option<Vec<(StaticId, Vec<u8>)>> {
+        keyed
+            .iter()
+            .map(|(key, bytes)| match blaze_items::resolve(db, *key) {
+                // clone: the statics a run from the settled state starts from
+                Some(blaze_items::Resolved::Item(blaze_items::ItemId::Static(id))) => {
+                    Some((id, bytes.clone()))
+                }
+                _ => None,
+            })
+            .collect() // alloc: once per run from the settled state
+    }
 }
 
 /// A calling crate's roots with their other spellings and machine-wide directories, and what
@@ -426,7 +462,7 @@ impl Library {
     fn session(&self, db: &Db, calling: Crate) -> Arc<SessionOf> {
         let now = blaze_memo::Database::memo(db).snapshot_epoch();
         // clone: the session's handle, held for one call
-        let session = Arc::clone(self.sessions.pin().get_or_insert_with(calling, SessionOf::new));
+        let session = Arc::clone(self.sessions.pin().get_or_insert_with(calling.key(db), SessionOf::new));
         {
             let mut held = session.lock();
             if held.at != Some(now) {
@@ -468,7 +504,7 @@ impl Library {
             kept.at == at && kept.made_of.iter().map(Option::as_deref).eq(made_of.iter().copied())
         };
         let pinned = self.kept_roots.pin();
-        if let Some(kept) = pinned.get(&calling).filter(|it| same(it)) {
+        if let Some(kept) = pinned.get(&calling.key(db)).filter(|it| same(it)) {
             return Arc::clone(kept); // clone: the roots' handle, held for one expansion
         }
         let kept = Arc::new(KeptRoots {
@@ -486,7 +522,7 @@ impl Library {
                 &blaze_vfs::outside::Looks::none(),
             ),
         });
-        pinned.insert(calling, Arc::clone(&kept)); // clone: as above
+        pinned.insert(calling.key(db), Arc::clone(&kept)); // clone: as above
         kept
     }
 }
@@ -748,6 +784,7 @@ pub fn load_wasm(
         let mut library = wasm::Library::load(modules, &macros.keeps, module, &what)
             .map_err(|why| refused(format!("{what} {why}")))?; // alloc: error path
         library.watch(db, krate).map_err(|why| refused(format!("{what} {why}")))?; // alloc: error path
+        library.fetched_into(macros.sources.as_deref());
         Ok(Engine::Wasm(library))
     })
 }
@@ -787,7 +824,7 @@ fn load_on(
     let library = Arc::new(Library {
         // alloc: once a proc-macro crate loaded
         macros: Arc::clone(macros), // clone: a refcount, once a proc-macro crate loaded
-        krate,
+        krate: krate.key(db),
         name,
         toolchain,
         engine,
@@ -1167,8 +1204,12 @@ impl Evaluated {
             return;
         }
         let session = self.library.session(db, calling);
-        // clone: the statics a run ahead starts from, once per call run ahead
-        let preset = session.lock().statics.clone();
+        // clone: the statics a run ahead starts from, once per call run ahead, with the
+        // revision they are of
+        let (at, preset) = {
+            let held = session.lock();
+            (held.at, held.statics.clone())
+        };
         let this = self.kept(db, calling, call);
         let _span = tracing::info_span!(
             target: "blaze",
@@ -1188,8 +1229,9 @@ impl Evaluated {
         };
         let mut held = session.lock();
         // A turn already found a run ahead stale, or a static now holds an address: no turn
-        // takes this one.
-        if held.serial || held.holds {
+        // takes this one. Nor does one of a session started again for another revision since,
+        // whose statics are of another snapshot than the ones this run named.
+        if held.at != at || held.serial || held.holds {
             return;
         }
         held.ahead.push(Ahead { this, preset, ran });
@@ -1277,7 +1319,7 @@ impl Evaluated {
     ) -> Result<Result<(), &'static str>, ProcMacroExpansionError> {
         const DIFFERS: &str = "its macro's crate settles, yet it gives otherwise from the fresh state than from the settled one, or its first calls leave other states: what it gives depends on whether it ran first";
         let library = &*self.library;
-        // Which database: a `StaticId` belongs to its database's arenas.
+        // Which database: the settled state is one a first call of this database left.
         let at = db.nonce();
         // The settled state, and the statics to run the other state from: none for the fresh.
         let other: Vec<(StaticId, Vec<u8>)> = match (from.replayed, from.start) {
@@ -1292,6 +1334,8 @@ impl Evaluated {
                 let Some(digest) = start_digest(db, &statics) else {
                     return Ok(Err(concat!("its macro's crate settles, and it was not shown to give the same from the fresh state as from the settled one", ": the state it left has no digest")));
                 };
+                // Keyed before the lock, which no query is made under.
+                let keyed = Settled::keyed(db, &statics);
                 let mut settled = library.settled.lock();
                 if settled.as_ref().is_some_and(|it| it.digest != digest) {
                     drop(settled);
@@ -1300,16 +1344,22 @@ impl Evaluated {
                     }
                     return Ok(Err(DIFFERS));
                 }
-                // clone: as above
-                *settled = Some(Settled { digest, at, statics: statics.clone() });
+                *settled = Some(Settled { digest, at, statics: keyed });
                 drop(settled);
                 statics
             }
-            (false, None) => match &*library.settled.lock() {
-                // clone: once per such call, the statics it runs from
-                Some(it) if it.at == at => it.statics.clone(),
-                _ => return Ok(Err(concat!("its macro's crate settles, and it was not shown to give the same from the fresh state as from the settled one", ": it ran from the fresh state and left it, and no first call of this database has left the settled state yet"))),
-            },
+            (false, None) => {
+                // clone: once per such call, the keys and bytes it runs from, found in this
+                // snapshot outside the lock, which no query is made under
+                let keyed = match &*library.settled.lock() {
+                    Some(it) if it.at == at => it.statics.clone(),
+                    _ => return Ok(Err(concat!("its macro's crate settles, and it was not shown to give the same from the fresh state as from the settled one", ": it ran from the fresh state and left it, and no first call of this database has left the settled state yet"))),
+                };
+                match Settled::in_snapshot(db, &keyed) {
+                    Some(statics) => statics,
+                    None => return Ok(Err(concat!("its macro's crate settles, and it was not shown to give the same from the fresh state as from the settled one", ": a static of the settled state is not in this snapshot"))),
+                }
+            }
             // From the settled state: the other is the fresh one.
             (false, Some(digest)) => {
                 if library.settled.lock()
@@ -1488,7 +1538,7 @@ impl Evaluated {
         if shown {
             given.part("same from either state", &[1]);
         }
-        let key = RunKey { code: library.code.get(db, library.krate), given: given.finish() };
+        let key = RunKey { code: library.code.get(db, db.krate(library.krate)), given: given.finish() };
         let mut inputs = Calling::new(call.env);
         // What its key, reads and shape are written against: the calling crate's package and
         // `OUT_DIR` (`proc_macro_api::kept::roots`).
@@ -1673,7 +1723,7 @@ impl Evaluated {
         let mut tracked = Vec::new();
         // alloc: as above, the files the macro's code included
         let mut included = Vec::new();
-        code::included(db, library.krate, &mut included);
+        code::included(db, db.krate(library.krate), &mut included);
         let traced = assemble_seen(
             Self::lines(&ran, call.current_dir, &included, &mut tracked),
             &mut inputs,
@@ -1694,7 +1744,7 @@ impl Evaluated {
         let marked =
             view.kept_bytes(&traced, bytes.as_deref(), proc_macro_api::kept::left(&keyed, &view));
         if marked.relinked {
-            library.kept_roots.pin().remove(&calling);
+            library.kept_roots.pin().remove(&calling.key(db));
         }
         // Whether what it read fixes what it gave: always for a crate with no state; for one
         // that settles, once it gave the same from either state; never for another with a
@@ -1864,7 +1914,7 @@ impl ProcMacroExpander for Evaluated {
         db: &Db,
         call: ProcMacroCall<'_>,
     ) -> Result<Expanded, ProcMacroExpansionError> {
-        let calling = self.library.krate;
+        let calling = db.krate(self.library.krate);
         self.expand_keyed(db, calling, call)
     }
 
@@ -1893,8 +1943,7 @@ impl ProcMacroExpander for Evaluated {
             return false;
         }
         let (new, old) = (&self.library, &other.library);
-        let another_module = self.function == other.function
-            && self.index == other.index
+        let another_module = self.index == other.index
             && self.kind == other.kind
             && self.name == other.name
             && Arc::ptr_eq(&new.macros, &old.macros)
@@ -1926,8 +1975,13 @@ impl ProcMacroExpander for Evaluated {
                         "a proc macro's expanders loaded again are not the ones its crate has"
                     );
                 }
+                // Not by `function`: a `FunctionId` is of the proc-macro crate's arena, which
+                // a write to the crate renews, so the same macro loaded again in the next build
+                // has another id. Equal libraries (the crate's key, its code, the module it
+                // runs) and the same index, kind and name are the same macro; comparing the id
+                // gave the crate its expanders again each build, which renewed its arena and
+                // its dependents', whose bodies were all inferred again.
                 self.library.same(&other.library)
-                    && self.function == other.function
                     && self.index == other.index
                     && self.kind == other.kind
                     && self.name == other.name

@@ -81,6 +81,9 @@ thread_local! {
     static LOSES_RUNS: Cell<bool> = const { Cell::new(false) };
     /// Whether every fetch fails, as each does in a blaze built without `net`.
     static FAILS_FETCHES: Cell<bool> = const { Cell::new(false) };
+    /// Whether the load names the package's place twice in one answer, as a load names one git
+    /// checkout for each of its packages the lock file pins (#2186).
+    static NEEDS_TWICE: Cell<bool> = const { Cell::new(false) };
     /// How many times a writer applied what was asked of it.
     static APPLIES: Cell<usize> = const { Cell::new(0) };
     /// How many of a writer's applies ran outside a write's task (`job::IN_WRITE_TASK`): on
@@ -463,6 +466,12 @@ impl Query for FakePlan {
             .filter(|fetch| !config.mounts.iter().any(|it| it.at == fetch.at))
             .collect();
         if !missing.is_empty() {
+            let mut missing = missing;
+            if NEEDS_TWICE.get()
+                && let Some(again) = missing.iter().find(|it| it.at == DEP).cloned()
+            {
+                missing.push(again);
+            }
             return Ok(Cbor(Planned::Needs(missing)));
         }
         let wave = manifest.strip_prefix("wave ").and_then(|it| it.trim().parse().ok());
@@ -1974,6 +1983,7 @@ fn options() -> Options {
         profiling: None,
         without: super::daemon::Without::default(),
         premises: super::daemon::Premises::of_this_process().expect("the test's own executable"),
+        memory: 32 << 30,
         unheld: None,
     }
 }
@@ -2294,6 +2304,32 @@ fn a_build_nothing_can_move_fails_with_the_stall_naming_each_wait() {
         (2.0..10.0).contains(&quiet),
         "the stall is said within seconds of the build going still: {said}"
     );
+}
+
+/// #2186: a load that names one place twice in one answer (each package of a git repository
+/// the lock file pins, every one in the repository's one checkout, as the `[patch]`es of a
+/// workspace that sends several crates to one fork name it) is one fetch of it, and the build
+/// goes on. The daemon took the second name for the load asking again after the mount, and
+/// failed the build with "the load asked for ... again after it was fetched and mounted".
+#[test]
+fn a_place_the_load_names_twice_in_one_answer_is_fetched_once_and_the_build_goes_on() {
+    NEEDS_TWICE.set(true);
+    let mut sim = Sim::new(1, Faults::default());
+    checkout(&mut sim, "[package]\nname = \"app\"\n");
+    let steps = Arc::new(Fake::default());
+    let mut daemon = start(sim, &steps, 1);
+    let mut client = dial(&mut daemon);
+    let id = client
+        .send(&mut daemon, Request::Build { view: ViewRef::Head("/w".into()), targets: agent() });
+    let got = client.wait(&mut daemon, id);
+    NEEDS_TWICE.set(false);
+
+    assert_eq!(got.last(), Some(&Response::Done { ok: true }), "{got:#?}");
+    assert!(
+        !got.iter().any(|it| matches!(it, Response::Error(error) if error.what.contains("again after it was fetched"))),
+        "a place named twice in one answer is no loop: {got:#?}"
+    );
+    assert_eq!(steps.fetched.lock().get(DEP).copied(), Some(1), "the place is fetched once");
 }
 
 /// Lane seedmem's hang (2026-11-02): a blaze built without `net` fails every fetch (`NoNet`),
@@ -5597,6 +5633,7 @@ fn each_kind_of_batch_runs_its_own_step_of_the_front_end() {
                 front: Arc::new(FakeFront { kind: JobKind::Build, runs: false }),
                 back: Default::default(),
                 hops: Arc::from(Vec::new()),
+                restart: Arc::new(super::job::restart_never()),
             },
         )
     };
@@ -5764,13 +5801,9 @@ fn query_applies(seed: u64) -> (usize, usize, Result<Vec<Vec<usize>>, String>) {
 /// `Jobs::units_applied`'s send of a waiting write removed: seeds 12, 21 and 26 then apply
 /// on the loop, in no frame.
 ///
-/// Seeds 2 and 13 stall, with or without this fix, and are pinned here so the pin fails the
-/// day they stop: the job's reading tasks held while its write waits (`Build::held`) are
-/// Running to the plane, so they hold its threads (2 in these tests), and the write's own task
-/// is admitted by threads like any other, so it never starts (the stall's line `2 tasks held,
-/// applying on node 21`). `a_reach_builds_its_views_proc_macros_and_build_scripts_before_it_reads_them`
-/// fails on the same stall at this commit's base. A stalled seed still applies nothing on the
-/// loop.
+/// No seed stalls: the job's reading tasks held while its write waits (`Build::held`) are
+/// Running to the plane and can take every worker thread (2 in these tests), and the write's
+/// own task is admitted by an IO thread, so it starts whatever they hold.
 #[test]
 fn a_query_applies_its_views_writes_on_a_write_task_in_a_frame_over_many_seeds() {
     let mut stalled = Vec::new(); // alloc: a test's record
@@ -5784,13 +5817,10 @@ fn a_query_applies_its_views_writes_on_a_write_task_in_a_frame_over_many_seeds()
                 vec![vec![3]],
                 "seed {seed}: the query read the build script's run applied"
             ),
-            Err(stall) => {
-                assert!(stall.contains("tasks held"), "seed {seed}: another stall: {stall}");
-                stalled.push(seed);
-            }
+            Err(stall) => stalled.push((seed, stall)),
         }
     }
-    assert_eq!(stalled, vec![2, 13], "the seeds whose held tasks fill every thread");
+    assert!(stalled.is_empty(), "seeds that stalled: {stalled:#?}");
 }
 
 /// A query of the head `/w`, its responses; it ended ok.
@@ -6032,14 +6062,8 @@ fn two_applying_queries_planted(seed: u64) -> Result<((usize, usize), Vec<Vec<us
 /// The invariant: a query whose view's proc macros and build scripts are built and applied
 /// first (`Jobs::units_applied`, its last write on a write's task) still hands its front end
 /// back: the second query lowers into it, and reads the build script's run applied.
-///
-/// The seeds that stall are pinned as in
-/// [`a_query_applies_its_views_writes_on_a_write_task_in_a_frame_over_many_seeds`], so the pin
-/// fails the day they stop. It is the same stall, the job's write waiting on its held reading
-/// tasks, which hold the plane's two threads: seeds 2 and 13 in the first query, as there, and
-/// 1, 3, 24 and 27 in the second. It is not this change's: with the front end dropped
-/// (`job::PLANT_QUERY_DROPS_FRONT`, the code before) the second query stalls the same way, in
-/// seeds 7, 16, 22 and 24 (2026-11-14), a lowering anew giving another schedule.
+/// No seed stalls on its job's write: the write is admitted by an IO thread, as in
+/// [`a_query_applies_its_views_writes_on_a_write_task_in_a_frame_over_many_seeds`].
 #[test]
 fn a_query_that_applies_its_views_units_still_hands_its_front_end_back_over_many_seeds() {
     let mut stalled = Vec::new(); // alloc: a test's record
@@ -6053,13 +6077,10 @@ fn a_query_that_applies_its_views_units_still_hands_its_front_end_back_over_many
                     "seed {seed}: each query read the build script's run applied: {read:?}"
                 );
             }
-            Err(stall) => {
-                assert!(stall.contains("tasks held"), "seed {seed}: another stall: {stall}");
-                stalled.push(seed);
-            }
+            Err(stall) => stalled.push((seed, stall)),
         }
     }
-    assert_eq!(stalled, vec![1, 2, 3, 13, 24, 27], "the seeds whose held tasks fill every thread");
+    assert!(stalled.is_empty(), "seeds that stalled: {stalled:#?}");
     // The control: with the front end dropped, the second query lowers anew.
     let planted = two_applying_queries(0, true).map(|it| it.0);
     assert_eq!(planted, Ok((1, 0)), "the planted bug's second query lowered into a kept front end");

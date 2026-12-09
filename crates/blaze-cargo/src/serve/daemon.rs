@@ -237,11 +237,48 @@ const MEMORY_LOG_EVERY: Duration = Duration::from_secs(30);
 /// (`crate::raw::memory::Purger::ask`): a forced collect of each thread's heaps costs it a
 /// walk of their pages, so not at every word of pressure.
 const PURGE_EVERY: Duration = Duration::from_secs(1);
+/// How often, at most, the daemon's own footprint past half the memory it may hold asks the
+/// purger for a purge ([`Daemon::plot`]), and only while the allocators keep at least
+/// [`OWN_PURGE_KEPT`] freed and resident. The system's pressure never comes on a machine with
+/// more memory than the daemon may hold, so the system allocator's zones kept every page freed
+/// to them: up to 7.9 GiB freed and resident in the tail of fifteen's cold build, killed at 84
+/// GiB with two tasks running (bcold72). A purge holds each zone's lock while it walks it, and
+/// every worker that allocates waits: asked every 5 s, the purges ran back to back and the
+/// build's 14 tasks ran on one core (bcold74, 7 units in 6 minutes).
+const OWN_PURGE_EVERY: Duration = Duration::from_secs(60);
+
+/// What the allocators keep freed and resident before the daemon's own footprint asks a purge
+/// ([`OWN_PURGE_EVERY`]).
+const OWN_PURGE_KEPT: u64 = 2 << 30;
 /// How long one unit's step runs, while no other ends, before what every thread is inside is
 /// written to the log ([`Daemon::watch`]): a warning, never a failure.
 const LONG_STEP: Duration = Duration::from_secs(300);
 /// The most nodes a [`Still`] names one by one.
 const STILL_NAMED: usize = 64;
+
+/// Whether a footprint of `bytes` asks the purger for the heaps' free pages, `since` the last
+/// time it did, in a daemon that may hold `memory`: past half of it, once an
+/// [`OWN_PURGE_EVERY`].
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn own_purge_due(bytes: u64, kept: u64, memory: u64, since: Duration) -> bool {
+    memory > 0 && bytes.saturating_mul(2) >= memory && kept >= OWN_PURGE_KEPT && since >= OWN_PURGE_EVERY
+}
+
+#[cfg(test)]
+mod own_purge_tests {
+    use super::*;
+
+    #[test]
+    fn a_daemon_past_half_its_memory_asks_a_purge_once_a_while() {
+        let gib = 1u64 << 30;
+        let kept = OWN_PURGE_KEPT;
+        assert!(own_purge_due(42 * gib, kept, 84 * gib, OWN_PURGE_EVERY));
+        assert!(!own_purge_due(41 * gib, kept, 84 * gib, OWN_PURGE_EVERY), "under half");
+        assert!(!own_purge_due(80 * gib, kept - 1, 84 * gib, OWN_PURGE_EVERY), "little kept");
+        assert!(!own_purge_due(80 * gib, kept, 84 * gib, OWN_PURGE_EVERY / 2), "asked a moment ago");
+        assert!(!own_purge_due(80 * gib, kept, 0, OWN_PURGE_EVERY), "no memory said");
+    }
+}
 
 /// Whether `effect` ends on its own with a completion of its own: not a watch or a listen,
 /// in flight until undone, nor the server's (a client's receive waits on the client), nor one
@@ -599,6 +636,10 @@ pub struct Options {
     pub without: Without,
     /// The premises of every request slot this daemon writes ([`Premises`]).
     pub premises: Premises,
+    /// The memory the daemon may hold ([`super::job::kept::limit`]): the link images kept
+    /// between links hold a part of it together ([`super::job::kept::budget`]), and a build
+    /// past half of it serves its finished dependencies from their images (`unit::Swap`).
+    pub memory: u64,
     /// Its grace when it exits once no connection holds it ([`super::unheld`],
     /// `BLAZE_DAEMON_EXIT_UNHELD`): it stops itself once no client or launcher connection was
     /// open for this long. `None` exits only as [`super::idle::exit_due`] says, or when told.
@@ -764,6 +805,21 @@ enum Stopping {
 /// each turn's plane step reads what the running tasks hold (`Plane::measure`), which memory
 /// admission decides on, so one long task is still read this often. No task's end waits for it.
 const MEASURES_EVERY: Duration = Duration::from_millis(10);
+
+/// The bytes a store's segments may hold undrained before the loop commits them
+/// ([`Daemon::puts_turn`]): two of a commit's drains (`blaze_cas`'s `DRAIN_MOST`, 128 MiB), so
+/// a cold build commits some 30 times rather than holding gigabytes to its snapshot.
+const PUTS_FLUSH_FROM: u64 = 256 << 20;
+
+/// What the stores' pools may hold before the loop gives back their unpinned pages
+/// ([`Daemon::puts_turn`]): with the stores committed as a build puts, the pool took every
+/// committed byte as a loaded page and held 4.3 GiB when fifteen's cold build was killed at 84
+/// GiB (bcold67), where 0.63 was its most before.
+const POOL_HELD_MOST: u64 = 1 << 30;
+
+/// How often the loop looks at what the stores hold undrained: the look walks each segment's
+/// chunks past its drain.
+const PUTS_LOOK_EVERY: Duration = Duration::from_secs(1);
 
 /// What ends the loop's wait for its driver between turns, besides the driver's own completions
 /// (a client's connection or request, a file, a child, a watch): the timer the loop set, and
@@ -1016,6 +1072,11 @@ pub struct Daemon<D: Driver, S: Steps> {
     worked: bool,
     /// When the daemon was first seen with nothing to do since it last worked.
     idle_since: Option<Duration>,
+    /// [`super::signals::continues`] at the last idle look: a continue since starts the idle
+    /// stretch again ([`super::idle::stretch`]).
+    continues_seen: u32,
+    /// [`super::signals::continues`] at the stall watchdog's last look ([`Daemon::note_continues`]).
+    stall_continues_seen: u32,
     /// When the memory's breakdown by area was last plotted ([`super::breakdown::EVERY`]), on
     /// the driver's clock, and which tags it wrote so far.
     broken_down: Duration,
@@ -1030,6 +1091,11 @@ pub struct Daemon<D: Driver, S: Steps> {
     /// When the system's memory pressure last asked for the heaps' free pages back
     /// ([`PURGE_EVERY`]), on the driver's clock.
     given_back: Duration,
+    /// When the daemon's own footprint, past half the memory it may hold, last asked for them
+    /// ([`OWN_PURGE_EVERY`]), on the driver's clock.
+    own_given_back: Duration,
+    /// The memory the daemon may hold ([`Options::memory`]).
+    memory: u64,
     /// Whether this stretch with nothing to do gave its warm memory back ([`super::idle`]).
     idle: super::idle::Idle,
     /// The countdown of a daemon that exits once no connection holds it ([`super::unheld`],
@@ -1044,6 +1110,9 @@ pub struct Daemon<D: Driver, S: Steps> {
     /// Whether the system's memory pressure is watched ([`PRESSURE`]): from the start until its
     /// watch fails (no source here) or is undone at the stop.
     pressure_watched: bool,
+    /// When the loop last looked at what its stores' segments hold undrained
+    /// ([`Daemon::puts_turn`]).
+    puts_looked: Duration,
     /// The collector of what blaze keeps on disk ([`super::gc`]): `blaze serve`'s daemon's
     /// alone ([`Daemon::collect`]), as a test's daemons share no disk of their own.
     gc: Option<super::gc::Gc>,
@@ -1834,8 +1903,10 @@ impl<D: Driver, S: Steps> Daemon<D, S> {
         };
         let restoring =
             tracing::info_span!(target: "blaze", "daemon start: restore the VFS").entered();
-        // The VFS's file texts are the store's: the image names each file by its id alone.
-        let texts = super::image::StoreTexts::new(&mut store);
+        // The VFS's file texts are the store's: the image names each file by its id alone. The
+        // daemon's direct reads are made here, before the VFS, which reads its texts by them.
+        let stores = super::direct::Stores::new(store.reader(), std.reader(), options.reads.clone()); // clone: a path's refcount, once a start
+        let texts = super::image::StoreTexts::new(&mut store, Arc::clone(&stores));
         let (mut vfs, recovered) = Vfs::restore(
             journal.clone(),
             VFS,
@@ -1949,7 +2020,8 @@ impl<D: Driver, S: Steps> Daemon<D, S> {
             runs_end: RUNS_END,
             slots: format!("/{state}/slots"),
             premises: options.premises.clone(), // clone: the jobs' own copy, once a start
-            stores: super::direct::Stores::new(store.reader(), std.reader(), options.reads.clone()), // clone: a path's refcount, once a start
+            stores,
+            memory: options.memory,
         })
         .map_err(|error| format!("the jobs' tables: {error}"))?;
         // The front end's carry sessions the journal marks: each checkout's next build opens
@@ -2046,16 +2118,21 @@ impl<D: Driver, S: Steps> Daemon<D, S> {
             plotted: Duration::ZERO,
             worked: false,
             idle_since: None,
+            continues_seen: super::signals::continues(),
+            stall_continues_seen: super::signals::continues(),
             broken_down: Duration::ZERO,
             shown: super::breakdown::Shown::default(),
             looked: Duration::ZERO,
             builds: Vec::new(), // alloc: none until a build is looked at
             memory_logged: Duration::ZERO,
             given_back: Duration::ZERO,
+            own_given_back: Duration::ZERO,
+            memory: options.memory,
             idle: super::idle::Idle::default(),
             solo: blaze_certify::kept::Take::new(SOLO_ROWS),
             solo_looked: None,
             pressure_watched: true,
+            puts_looked: Duration::ZERO,
             gc: None,
             settles: None,
             collects: None,
@@ -2690,6 +2767,7 @@ impl<D: Driver, S: Steps> Daemon<D, S> {
         }
         self.between();
         self.settle_turn();
+        self.puts_turn();
         self.collect_turn();
         // A stalled job's leases end once its tasks let go of it.
         self.jobs.release_leases();
@@ -2924,8 +3002,21 @@ impl<D: Driver, S: Steps> Daemon<D, S> {
     /// [`super::still::WRITE_STILL_FOR`] on readers: [`Stillness`]). Held for [`STILL_FOR`], every job with a plane request under way fails with [`Still`], naming
     /// what each node waits on and every wait of the graph, and the daemon stops, as on a stall
     /// the watchdog finds.
+    /// A continue after a stop since the last look starts the stall watchdog's and the
+    /// stillness's quiet stretches again (`Watchdog::continued`, `Stillness::continued`).
+    fn note_continues(&mut self, now: u64) {
+        let continues = super::signals::continues();
+        if continues != self.stall_continues_seen {
+            self.stall_continues_seen = continues;
+            self.watchdog.continued(now);
+            self.stillness.continued(now);
+        }
+    }
+
+    /// [`Daemon::watch`]'s first look, and the stillness's.
     fn still(&mut self) {
         let now = ns(self.driver.now());
+        self.note_continues(now);
         let pool = blaze_graph::exec::shared();
         // The pool first: a task's job sends its end before its worker sleeps, so a pool seen
         // idle has sent every end it will, and the loop sees it ready below.
@@ -3198,6 +3289,10 @@ impl<D: Driver, S: Steps> Daemon<D, S> {
             blaze_profile::plot(Plot::Footprint, bytes);
             let kept = blaze_graph::arena::kept_of(&memory, bytes);
             blaze_profile::plot(Plot::AllocatorKeptBytes, kept);
+            if own_purge_due(bytes, kept, self.memory, now.saturating_sub(self.own_given_back)) {
+                self.own_given_back = now;
+                crate::raw::memory::purger().ask();
+            }
         }
         // Nothing to do for a while: the warm memory each thread keeps for its next task goes
         // back, once a stretch, on the purger's thread and the workers' own as they park
@@ -3221,13 +3316,10 @@ impl<D: Driver, S: Steps> Daemon<D, S> {
         // client or launcher is connected; a run with nothing changed is answered by its
         // client alone.
         let working = working || !self.jobs.idle() || self.jobs.storing() > 0;
-        let idle_for = match working {
-            true => {
-                self.idle_since = None;
-                Duration::ZERO
-            }
-            false => now.saturating_sub(*self.idle_since.get_or_insert(now)),
-        };
+        let continues = super::signals::continues();
+        let continued = continues != self.continues_seen;
+        self.continues_seen = continues;
+        let idle_for = super::idle::stretch(&mut self.idle_since, now, working, continued);
         // What an answered build left counts until it settles: its puts wait on the store's
         // commit, which may be slow but moving well past the exit's wait, and a stop gives up
         // what has not settled within its own bound (`STOP_SETTLES_WITHIN`).
@@ -3886,6 +3978,15 @@ impl<D: Driver, S: Steps> Daemon<D, S> {
             self.said(said);
         }
         self.spare.happened = happened;
+        // A build's gate opened (`job::restart`): its client heard the daemon stop and asks
+        // the build again of a fresh one, which the stop's image and stores serve.
+        if self.jobs.take_restart() && self.stopping.is_none() {
+            crate::serve::said::logged!(INFO,
+                "blaze serve: pid {} stops for a fresh daemon to finish the build",
+                std::process::id(),
+            );
+            self.stop();
+        }
     }
 
     /// Whether the daemon is between requests: none is read and held for its checkout's
@@ -4000,6 +4101,61 @@ impl<D: Driver, S: Steps> Daemon<D, S> {
                 }
             }
             self.settling = false;
+        }
+    }
+
+    /// Commits what the home store and the machine's layer hold in their writers' segments
+    /// once [`PUTS_FLUSH_FROM`] bytes wait undrained in either ([`Store::undrained`]), looked
+    /// at once every [`PUTS_LOOK_EVERY`], whatever the daemon is doing: a commit copies them
+    /// into packs and the segments' memory goes at the next grace.
+    ///
+    /// Before it nothing flushed the stores while a build ran: a unit's records and outputs
+    /// (into the home), a sealed unit's (into the layer), the expansions kept, were put as each
+    /// ended and committed with the build's snapshot. So every value a cold build made stayed
+    /// in memory to its end: fifteen's held 6.5 GiB of segments (`Tag::Store`) when it was
+    /// killed at 84 GiB, 8,965 units in (bcold66), where the one commit made 443 s in had
+    /// taken them from 1.66 GiB to 0.38. A read of a committed value reads its pack, through
+    /// the page cache: a put is readable from its segment and from its pack the same.
+    fn puts_turn(&mut self) {
+        // A task off the loop that waits for its puts through the process's handle asked for a
+        // commit ([`blaze_cas::Handle::ask_commit`]): a swap's images (`unit::deps`'s
+        // `Images::commit_made`). A flush during a commit is taken as that commit ends.
+        if self.store.ready() && blaze_cas::Handle::installed().is_some_and(blaze_cas::Handle::take_commit_ask) {
+            tracing::info!(target: "blaze", undrained = self.store.undrained(), "a store commit asked off the loop");
+            self.store.flush(&mut self.effects);
+        }
+        let now = self.driver.now();
+        if self.stopping.is_some() || now.saturating_sub(self.puts_looked) < PUTS_LOOK_EVERY {
+            return;
+        }
+        self.puts_looked = now;
+        // What the commits wrote stays in the stores' pools as loaded pages (`blaze_cas`'s
+        // pool, `append`), and nothing sets the pool's budget, so no load's sweep gives them
+        // back: past `POOL_HELD_MOST` the loop gives back what nothing pins or read since, one
+        // lap a look. Asked for the bytes past it (`evict_pool`), a sweep of two laps took the
+        // pages fifteen's last codegens read again and again every second, loaded them again,
+        // and starved their readers (bcold71: records said corrupt, "evicted as fast as it is
+        // loaded"), its pool held at 1.00 GiB.
+        let pooled = blaze_mem::tag::snapshot().get(blaze_mem::Tag::Pool).live;
+        if pooled > POOL_HELD_MOST {
+            let mut freed = 0;
+            for store in [&mut self.store, &mut self.std] {
+                if store.ready() && pooled - freed > POOL_HELD_MOST {
+                    freed += store.sweep_pool();
+                }
+            }
+            tracing::info!(target: "blaze", pooled, freed, "the stores' pools given back past what the loop keeps");
+        }
+        for (store, which) in [(&mut self.store, "home"), (&mut self.std, "layer")] {
+            if !store.ready() || store.committing() {
+                continue;
+            }
+            let undrained = store.undrained();
+            if undrained < PUTS_FLUSH_FROM {
+                continue;
+            }
+            tracing::info!(target: "blaze", store = which, undrained, "a store's puts committed as they grow");
+            store.flush(&mut self.effects);
         }
     }
 

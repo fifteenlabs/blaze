@@ -66,7 +66,7 @@ mod tests;
 
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, atomic::Ordering},
     time::Instant,
 };
@@ -125,8 +125,16 @@ pub(crate) struct Shared {
     pub(crate) state: PathBuf,
     pub(crate) launcher: PathBuf,
     /// The directory of blaze's stand-ins for the tools cargo names to a build script:
-    /// `rustc` and `rustdoc`, each blaze's own executable under that name.
+    /// `cargo`, `rustc` and `rustdoc`, each blaze's own executable under that name. First on
+    /// a script's `PATH` ([`script::reaching_blaze`]).
     pub(crate) tools: PathBuf,
+    /// The daemon's socket, which a build script's `cargo` asks a nested build of; none for
+    /// the one-shot build, which no other process reaches.
+    pub(crate) socket: Option<PathBuf>,
+    /// The `BLAZE_HOME` the daemon was started with, which names its socket: what a build
+    /// script's `cargo` is given to find this daemon ([`script::reaching_blaze`]). None when
+    /// the daemon's home is the default, which that `cargo` finds the same way.
+    pub(crate) home: Option<PathBuf>,
     /// blaze's sources directory ([`blaze_manifest::home::sources`]): a root of every
     /// build's places ([`portable::Places`]), so a registry crate's keys and front-end
     /// records do not say which home fetched it.
@@ -156,6 +164,9 @@ impl Real {
             launcher: paths.launcher.clone(),
             tools,
             // clone: once a daemon
+            socket: paths.socket.clone(),
+            home: std::env::var_os("BLAZE_HOME").filter(|it| !it.is_empty()).map(PathBuf::from),
+            // clone: once a daemon
             sources: sources.clone(),
             memos: memo::Memos::new(),
             host_cpu: hir_ty_codegen::host_cpu().map(|(name, features)| {
@@ -180,12 +191,14 @@ impl Real {
     }
 }
 
-/// blaze's executable linked as `rustc` and `rustdoc` in `dir`: what a build script is given as
-/// `RUSTC` and `RUSTDOC`, so a probe of them (`autocfg`, `version_check`) is answered by blaze
-/// and no rustc runs (docs/no-rustc.md).
+/// blaze's executable linked as `cargo`, `rustc` and `rustdoc` in `dir`: what a build script is
+/// given as `RUSTC` and `RUSTDOC`, so a probe of them (`autocfg`, `version_check`) is answered
+/// by blaze and no rustc runs (docs/no-rustc.md); and, `dir` first on its `PATH`, the `cargo`
+/// a script or a program it starts runs by name (cubeb-sys' CMake runs `cargo build` of its
+/// Rust backend), which is blaze's cargo asking this daemon for the build, as `$CARGO` is.
 fn stand_ins(dir: &std::path::Path, launcher: &std::path::Path) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
-    for name in ["rustc", "rustdoc"] {
+    for name in ["cargo", "rustc", "rustdoc"] {
         let at = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
         match std::fs::read_link(&at) {
             Ok(to) if to == launcher => continue,
@@ -683,6 +696,7 @@ impl Steps for Real {
                     &mut deps,
                 )?;
                 let end = BuildEnd::new(lowered.crates(), job.graph.len(), input.kind != JobKind::Check);
+                let swap = Box::new(Swap::of(&input.config.invocation.env, fresh, input.memory).map_err(Failed::Error)?); // alloc: once a job
                 let writer = UnitWriter {
                     walks,
                     session,
@@ -699,6 +713,7 @@ impl Steps for Real {
                     broken: false,
                     retractions,
                     end,
+                    swap,
                 };
                 Ok((writer, puts, misses))
             },
@@ -1231,6 +1246,400 @@ pub struct UnitWriter {
     retractions: u64,
     /// What the build's end lets go of its front end, told as its units compile ([`BuildEnd`]).
     end: BuildEnd,
+    /// The finished dependencies to serve from their images mid-build ([`Swap`]), boxed: the
+    /// writer travels in a job's closure, which a pool cell bounds at 2 KiB.
+    swap: Box<Swap>,
+}
+
+/// The variable that sets how many GiB the arenas of finished, still lowered dependencies hold
+/// before a build serves them from their images ([`Swap`]): a whole number, `off` for never,
+/// `0` for each crate as soon as it is finished.
+pub(crate) const SERVE_FINISHED: &str = "BLAZE_SERVE_FINISHED_GIB";
+
+/// [`SERVE_FINISHED`]'s value when unset.
+const SERVE_FINISHED_GIB: usize = 4;
+
+/// Serving finished dependencies from their images mid-build, so what the front end holds of
+/// them goes down to their images once nothing still to compile needs more.
+///
+/// Every arena of a crate declares a borrow of each of its dependencies', and a commit that
+/// drops an arena drops every arena that borrows it (`blaze_memo::Memo::next`): a finished
+/// crate's arena can't go while a dependent's stays. What is sound is a commit that gives the
+/// finished crates their images, which makes their arenas (served, read in place from the
+/// image's pages) and every dependent's (lowered again as asked) again. A commit needs the
+/// front end exclusive, so it is a write of the job: the tasks posted since it was asked wait
+/// for it, and it runs once those in flight are done.
+///
+/// So it is asked only when it pays ([`Swap::pays`]): the arenas of the finished, still lowered
+/// sealed crates hold at least [`SERVE_FINISHED`] GiB, units are left to compile, and either
+/// those arenas hold at least as much as every other arena together, or the daemon holds at
+/// least half the memory it may ([`JobInput::memory`]). The first is a swap that frees more than
+/// it throws away: every arena it remakes is one of the crates still compiling, lowered again as
+/// asked. The second is a swap that throws away more: late in a build the crates still
+/// compiling are the biggest (turso_core, gpui, tdlib-rs, slackdb), so the first never holds
+/// again, and fifteen's cold build made one swap at ~4,450 units and was killed at 84 GiB at
+/// 8,333 with 21 GiB of arenas (bcold57; bcold58's census: 5.3 GiB finished against 7.6 GiB
+/// still compiling at 15.5 GiB of arenas). Past half its memory, the work lowered again costs
+/// the build less than the memory it holds: with this rule bcold60 swapped at 29, 48.8 and 52.5
+/// GiB and held 55.6 GiB at 8,115 units (bcold57: ~67 at 7,831). What it cannot let go of is a
+/// served crate whose generic bodies later units instantiate: an image holds no bodies, so
+/// they are lowered again in its arena (turso_core 2.23 GiB lowered, 2.99 served by 546 units
+/// left, diesel 1.54). Fifteen's cold build held ~55 GiB at 8,000 of 9,911 units,
+/// most of it finished dependencies, and was killed at 84 GiB by the last units' own work
+/// (bcold52, bcold55, bcold56).
+///
+/// So a swap past half the memory also renews the served crates whose arenas regrew
+/// ([`Swap::renews`], [`renew_served`]): what the units that asked a served crate's generic
+/// bodies, signatures and impl lookups since it was served (or last renewed) left in its arena
+/// goes, and a unit still to compile asks again what it needs. It drops what a swap drops (the
+/// served crates' dependents), and asks no image of the store: a renewed crate is read from
+/// the image it was served. Fifteen's cold build made its last swap at 592 units left, and at
+/// 513 left its served crates' arenas held 13.9 of 18.7 GiB of arenas against 1.9 for every
+/// crate still compiling, its finished ones 0.4: under the floor, no swap was asked again,
+/// and it was killed at 84 GiB at 8,965 units (bcold66).
+struct Swap {
+    /// Bytes the finished crates' arenas hold before a swap is asked; `None` never asks one.
+    floor: Option<usize>,
+    /// Sealed crates every unit of which compiled, still lowered, by key.
+    finished: Vec<base_db::CrateKey, std::alloc::Global>,
+    /// Whether a swap is asked: the job's writer is waiting for it ([`Writer::waiting`]).
+    due: bool,
+    /// How many swaps this job made.
+    made: u32,
+    /// The memory the daemon may hold ([`JobInput::memory`]).
+    memory: u64,
+    /// What each served crate's arena held right after a swap served or renewed it, by key: what
+    /// it holds past that is what later units' asks left there ([`Swap::regrown`]). A crate
+    /// served from the store as the job began has none noted: all its arena holds counts.
+    served_at: blaze_hash::HashMap<base_db::CrateKey, usize, std::alloc::Global>,
+    /// The served crates the swap asked renews ([`renew_served`]), by key.
+    renew: Vec<base_db::CrateKey, std::alloc::Global>,
+}
+
+/// The swaps this process made, every job's: what a swap drops of its front end stays behind
+/// in the process (`job::restart`).
+static SWAPS_MADE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Whether this process swapped a front end mid-build ([`Swap`]).
+pub(crate) fn swapped() -> bool {
+    SWAPS_MADE.load(std::sync::atomic::Ordering::Relaxed) > 0
+}
+
+/// What a served crate's arena must hold past what it held when last served or renewed for a
+/// swap to renew it ([`Swap::regrown`]): a crate a few entries were asked of is not dropped
+/// with its dependents for them.
+const RENEW_FROM: usize = 16 << 20;
+
+impl Swap {
+    /// The swap of a job whose `env` is the request's and whose front end was lowered anew
+    /// (`fresh`): a front end kept from an earlier build swaps nothing, so an edit's build
+    /// spends no write on it (its finished crates were served by the build that lowered it).
+    fn of(env: &[(String, String)], fresh: bool, memory: u64) -> Result<Swap, ApiError> {
+        let floor = match env.iter().rev().find(|(name, _)| name == SERVE_FINISHED).map(|(_, value)| value.as_str()) {
+            None => Some(SERVE_FINISHED_GIB << 30),
+            Some("off") => None,
+            Some(value) => match value.parse::<usize>() {
+                Ok(gib) => Some(gib << 30),
+                Err(_) => {
+                    // alloc: error path
+                    let what = format!(
+                        "{SERVE_FINISHED}={value} is not a value blaze takes: a whole number of GiB the arenas of finished \
+                         dependencies hold before they are served from their images, or `off`"
+                    );
+                    return Err(ApiError::new(what, None));
+                }
+            },
+        };
+        let floor = floor.filter(|_| fresh);
+        Ok(Swap {
+            floor,
+            finished: Vec::new_in(std::alloc::Global),
+            due: false,
+            made: 0,
+            memory,
+            served_at: blaze_hash::HashMap::new_in(std::alloc::Global),
+            renew: Vec::new_in(std::alloc::Global),
+        })
+    }
+
+    /// Notes sealed crate `key` finished, `left` units of the build still to compile, and asks a
+    /// swap when the finished crates' arenas, or those and what served crates' arenas regrew,
+    /// hold what the type's doc says.
+    fn finished(&mut self, db: &base_db::Db, key: base_db::CrateKey, left: usize) {
+        if self.floor.is_none() {
+            return;
+        }
+        self.finished.push(key);
+        self.look(db, left);
+    }
+
+    /// Asks a swap when the finished crates' arenas, or those and what served crates' arenas
+    /// regrew, hold what the type's doc says, `left` units of the build still to compile: as a
+    /// crate finishes, and as any unit compiles, since late in a build a crate finishes seldom
+    /// while the served crates' arenas regrow (bcold68: 7.8 to 9.1 GiB regrown between swaps
+    /// past 60 GiB, each asked as a crate finished).
+    fn look(&mut self, db: &base_db::Db, left: usize) {
+        use blaze_memo::Id as _;
+        let Some(floor) = self.floor else { return };
+        if self.due || left == 0 {
+            return;
+        }
+        let memo = blaze_memo::Database::memo(db);
+        let finished: usize = self
+            .finished
+            .iter()
+            .filter_map(|&key| db.crate_at(key))
+            .filter_map(|krate| memo.held_in(krate.gid().arena()))
+            .sum();
+        let all = memo.held();
+        let resident = crate::raw::memory::footprint(std::process::id()).unwrap_or(0);
+        let pays = Swap::pays(floor, finished, all, resident, self.memory);
+        // Looked at only past half the memory, where a swap renews what regrew: a walk of every
+        // crate.
+        let (regrown, renew) = match self.floor != Some(0) && resident.saturating_mul(2) >= self.memory {
+            true => self.regrown(db),
+            false => (0, Vec::new_in(std::alloc::Global)),
+        };
+        if !pays && !Swap::renews(floor, finished, regrown, resident, self.memory) {
+            return;
+        }
+        self.due = true;
+        crate::serve::said::logged!(INFO,
+            "blaze serve: finished dependencies to be served from their images: {} crates, their arenas {:.2} GiB of {:.2} GiB; {} served crates to renew, regrown {:.2} GiB; {left} units left, the daemon holding {:.2} GiB of {:.2}",
+            self.finished.len(),
+            finished as f64 / f64::from(1 << 30),
+            all as f64 / f64::from(1 << 30),
+            renew.len(),
+            regrown as f64 / f64::from(1 << 30),
+            resident as f64 / f64::from(1 << 30),
+            self.memory as f64 / f64::from(1 << 30),
+        );
+        self.renew = renew;
+    }
+
+    /// The served crates whose arenas hold at least [`RENEW_FROM`] more than when a swap last
+    /// served or renewed them ([`Swap::served_at`]), by key, and how much more they hold in all.
+    fn regrown(&self, db: &base_db::Db) -> (usize, Vec<base_db::CrateKey, std::alloc::Global>) {
+        use blaze_memo::Id as _;
+        let memo = blaze_memo::Database::memo(db);
+        let mut regrown = 0;
+        // alloc: once a look past half the memory, a key per served crate that regrew
+        let mut renew = Vec::new_in(std::alloc::Global);
+        for &krate in base_db::all_crates(db).iter() {
+            if !hir_def::deps::is_served(db, krate) {
+                continue;
+            }
+            let Some(held) = memo.held_in(krate.gid().arena()) else { continue };
+            let key = krate.key(db);
+            let grew = held.saturating_sub(self.served_at.get(&key).copied().unwrap_or(0));
+            if grew >= RENEW_FROM {
+                regrown += grew;
+                renew.push(key);
+            }
+        }
+        (regrown, renew)
+    }
+
+    /// Whether renewing served crates whose arenas regrew `regrown` bytes pays, beside finished
+    /// crates' arenas of `finished` bytes the same swap serves: the daemon holds at least half
+    /// its `memory` and the two reach the floor, half the floor past three quarters of the
+    /// memory, where a few units' codegen takes the rest (bcold67: 64 -> 88 GiB in a minute at
+    /// 9,001 units, its last swap at 58 GiB). A renewal has a price: the crates it drops get
+    /// new ids, so the trait solver interns their types again, and its tables, which nothing
+    /// releases mid-build, went from 3.4 GiB (bcold66, no renewal) to 6.9 over the six renewals
+    /// bcold69 made from 42 GiB on. Renewing only past three quarters held them to 4.5 GiB but
+    /// went less far (bcold70: 9,094 units, against bcold69's 9,264). Never at a floor of 0, a
+    /// test's setting that swaps each crate as it is finished.
+    fn renews(floor: usize, finished: usize, regrown: usize, resident: u64, memory: u64) -> bool {
+        let floor = match resident.saturating_mul(4) >= memory.saturating_mul(3) {
+            true => floor / 2,
+            false => floor,
+        };
+        floor > 0 && regrown > 0 && resident.saturating_mul(2) >= memory && finished + regrown >= floor
+    }
+
+    /// Whether serving the finished crates now pays, their arenas holding `finished` bytes of
+    /// every arena's `all`, the daemon `resident` bytes of the `memory` it may hold: the
+    /// type's rule. A floor of 0 serves each crate as soon as it is finished, whatever the
+    /// others hold: a test's setting, a swap a crate.
+    fn pays(floor: usize, finished: usize, all: usize, resident: u64, memory: u64) -> bool {
+        finished >= floor
+            && (floor == 0 || finished.saturating_mul(2) >= all || resident.saturating_mul(2) >= memory)
+    }
+}
+
+/// Serves `swap`'s finished crates from their images and renews the served crates it found
+/// regrown (the write [`Swap`] asks): [`serve_finished`], then [`renew_served`] of those it did
+/// not just serve, and notes what each served or renewed crate's arena holds after.
+fn swap_finished(
+    lowered: &mut Lowered,
+    job: &Job,
+    session: &mut deps::Session,
+    kept: &mut Option<deps::Kept>,
+    swap: &mut Swap,
+) -> Result<(), ApiError> {
+    use blaze_memo::Id as _;
+    let renew = std::mem::replace(&mut swap.renew, Vec::new_in(std::alloc::Global));
+    let written = serve_finished(lowered, job, session, kept, swap)?;
+    // alloc: once per swap, the served crates it renews
+    let mut renew: Vec<base_db::CrateKey, std::alloc::Global> = renew;
+    renew.retain(|key| written.binary_search(key).is_err());
+    if !renew.is_empty() {
+        renew_served(lowered, &renew, swap.made);
+    }
+    let db = lowered.db();
+    let memo = blaze_memo::Database::memo(db);
+    for &key in written.iter().chain(renew.iter()) {
+        let held = db.crate_at(key).and_then(|krate| memo.held_in(krate.gid().arena())).unwrap_or(0);
+        swap.served_at.insert(key, held);
+    }
+    Ok(())
+}
+
+/// The kind of the gift that renews a served crate's arena ([`renew_served`]): read by no
+/// query, it only marks the arena.
+struct Renewed;
+
+/// Drops the arenas of the served crates `keys` and of every crate that borrows from them, in
+/// one commit: each is given a [`Renewed`] gift it never held, which marks its arena, and the
+/// commit drops what borrows a marked arena (`blaze_memo::Memo::next`). A renewed crate keeps
+/// its image, its impl tables and the rest a serve gave it (gifts, not its arena's entries),
+/// so it is read from the same image again as asked; what its arena held past that (the bodies,
+/// signatures and lookups later units asked of it) is asked again by the units that need it.
+/// `generation`: the swap's number, the gift's value, so each renewal gives a value no earlier
+/// one gave.
+fn renew_served(lowered: &mut Lowered, keys: &[base_db::CrateKey], generation: u32) {
+    let started = blaze_profile::clock::mono_ns();
+    let span = tracing::info_span!(target: "blaze", "served dependencies renewed", crates = keys.len()).entered();
+    let before = blaze_memo::Database::memo(lowered.db()).held();
+    // Every crate's trait solver caches go first: those of the crates the commit drops name
+    // ids no snapshot after it has, and a goal asked again is solved again. Kept, they were
+    // the global goals' 3.4 GiB of the heap at bcold68's kill, after seven renewals.
+    let dropped = hir::evict::drop_crates_after_store(lowered.db(), &[], true);
+    let mut edit = lowered.served_db().edit();
+    for &key in keys {
+        edit.give::<Renewed>(key, base_db::Given::new(generation));
+    }
+    _ = edit.commit();
+    let after = blaze_memo::Database::memo(lowered.db()).held();
+    drop(span);
+    let gib = |bytes: usize| bytes as f64 / f64::from(1 << 30);
+    crate::serve::said::logged!(INFO,
+        "blaze serve: served dependencies renewed: {} crates, {} solver caches let go, all arenas {:.2} -> {:.2} GiB, in {:.1} s",
+        keys.len(),
+        dropped.solver_caches,
+        gib(before),
+        gib(after),
+        (blaze_profile::clock::mono_ns() - started) as f64 / 1e9,
+    );
+}
+
+/// Serves `swap`'s finished crates from their images: stores each one's image
+/// ([`deps::store_finished`]), then serves their units ([`deps::serve`]), whose commit makes
+/// their arenas and their dependents' again. Gives the crates served, by key, sorted. A store
+/// that fails leaves the front end as it was: said, and those crates stay lowered. A serve that
+/// fails has left the front end partly served: the writer's own error, as [`serve_written`]'s.
+fn serve_finished(
+    lowered: &mut Lowered,
+    job: &Job,
+    session: &mut deps::Session,
+    kept: &mut Option<deps::Kept>,
+    swap: &mut Swap,
+) -> Result<Vec<base_db::CrateKey, std::alloc::Global>, ApiError> {
+    use blaze_memo::Id as _;
+    let none = || Vec::new_in(std::alloc::Global);
+    let finished = std::mem::replace(&mut swap.finished, Vec::new_in(std::alloc::Global));
+    if finished.is_empty() {
+        return Ok(none());
+    }
+    let Some(served) = kept.as_ref() else { return Ok(none()) };
+    let started = blaze_profile::clock::mono_ns();
+    let held = |lowered: &Lowered, keys: &[base_db::CrateKey]| -> (usize, usize) {
+        let db = lowered.db();
+        let memo = blaze_memo::Database::memo(db);
+        let of: usize = keys
+            .iter()
+            .filter_map(|&key| db.crate_at(key))
+            .filter_map(|krate| memo.held_in(krate.gid().arena()))
+            .sum();
+        (of, memo.held())
+    };
+    let (before_of, before_all) = held(lowered, &finished);
+    let span = tracing::info_span!(
+        target: "blaze",
+        "finished dependencies served from their images",
+        crates = finished.len(),
+        written = tracing::field::Empty,
+        refused = tracing::field::Empty,
+    );
+    let _span = span.enter();
+    let stored = match cancellable(|| deps::store_finished(lowered, served, session, &finished)) {
+        Ok(Ok(stored)) => stored,
+        Ok(Err(error)) => {
+            crate::serve::said::logged!(WARN,
+                "blaze serve: finished dependencies stay lowered: their images were not written: {}",
+                error.what
+            );
+            return Ok(none());
+        }
+        Err(Failed::Again) => return Err(ApiError::new("storing the finished dependencies' images was cancelled", None)),
+        Err(Failed::Error(error)) => return Err(error),
+    };
+    span.record("written", stored.written.len() as u64);
+    span.record("refused", stored.refused.len() as u64);
+    let stored_ns = blaze_profile::clock::mono_ns();
+    if stored.written.is_empty() {
+        return Ok(none());
+    }
+    let units: Vec<u32> = (0..job.graph.len())
+        .filter(|&unit| job.crates.key(unit).is_some_and(|key| stored.written.binary_search(&key).is_ok()))
+        .map(|unit| unit as u32)
+        .collect(); // alloc: once per swap, the units of the crates served
+    deps::serve(lowered, job, &units, session, kept)?;
+    swap.made += 1;
+    SWAPS_MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let (after_of, after_all) = held(lowered, &stored.written);
+    let gib = |bytes: usize| bytes as f64 / f64::from(1 << 30);
+    let secs = |ns: i64| ns as f64 / 1e9;
+    crate::serve::said::logged!(INFO,
+        "blaze serve: finished dependencies served from their images (swap {}): {} crates served, {} stay lowered; their arenas {:.2} -> {:.2} GiB, all arenas {:.2} -> {:.2} GiB; images written in {:.1} s, served in {:.1} s",
+        swap.made,
+        stored.written.len(),
+        stored.refused.len(),
+        gib(before_of),
+        gib(after_of),
+        gib(before_all),
+        gib(after_all),
+        secs(stored_ns - started),
+        secs(blaze_profile::clock::mono_ns() - stored_ns),
+    );
+    let mut written = Vec::new_in(std::alloc::Global);
+    written.extend(stored.written.iter().copied());
+    Ok(written)
+}
+
+/// How many units of each crate have not compiled yet in a build: which crate a unit's compile
+/// finishes ([`BuildEnd::compiled`]).
+pub(super) struct Finishing<K> {
+    open: blaze_hash::HashMap<K, u32, std::alloc::Global>,
+}
+
+impl<K: Copy + Eq + std::hash::Hash> Finishing<K> {
+    /// Each unit's crate, none for a unit of no crate.
+    pub(super) fn new(of: &[Option<K>]) -> Finishing<K> {
+        let mut open = blaze_hash::HashMap::new_in(std::alloc::Global);
+        for &krate in of.iter().flatten() {
+            *open.entry(krate).or_insert(0) += 1;
+        }
+        Finishing { open }
+    }
+
+    /// One more unit of `krate` compiled (each unit told once): `krate` when it was its last.
+    pub(super) fn compiled(&mut self, krate: K) -> Option<K> {
+        let open = self.open.get_mut(&krate)?;
+        *open = open.checked_sub(1)?;
+        (*open == 0).then_some(krate)
+    }
 }
 
 /// The most crates a build may make and still be an edit's ([`BuildEnd::release`]): the crate
@@ -1261,18 +1670,45 @@ struct BuildEnd {
     kept: Vec<bool>,
     /// Each unit whose compile ended ([`Writer::compiled`]).
     compiled: Vec<bool>,
+    /// Each crate's units whose compile has not ended yet.
+    open: Finishing<base_db::CrateKey>,
+    /// How many units' compiles have not ended yet.
+    left: usize,
     /// Whether the build compiles code: none for a check.
     compiles: bool,
 }
 
 impl BuildEnd {
     fn new(crates: &Crates, units: usize, compiles: bool) -> BuildEnd {
+        BuildEnd::of((0..units).map(|unit| crates.key(unit)).collect(), compiles) // alloc: a crate a unit, once per build
+    }
+
+    fn of(of: Vec<Option<base_db::CrateKey>>, compiles: bool) -> BuildEnd {
+        let units = of.len();
+        let open = Finishing::new(&of);
         BuildEnd {
-            of: (0..units).map(|unit| crates.key(unit)).collect(), // alloc: a crate a unit, once per build
+            of,
             kept: vec![false; units],     // alloc: a flag a unit, once per build
             compiled: vec![false; units], // alloc: a flag a unit, once per build
+            open,
+            left: units,
             compiles,
         }
+    }
+
+    /// Notes that `unit`'s compile ended: the crate it is of when that was its last unit's,
+    /// in a build that compiles code. Lets go of the solver caches then, not at the build's
+    /// end: kept for every dependency until the end, they were most of the trait solver's heap
+    /// in fifteen's cold build, which was killed at 84 GiB before its end (bcold45, 8,738 of
+    /// 9,911 units).
+    fn compiled(&mut self, unit: usize) -> Option<base_db::CrateKey> {
+        let compiled = self.compiled.get_mut(unit)?;
+        if std::mem::replace(compiled, true) {
+            return None;
+        }
+        self.left -= 1;
+        let finished = self.open.compiled(self.of[unit]?);
+        finished.filter(|_| self.compiles)
     }
 
     /// How many crates the build made: those of a compiled unit not found kept.
@@ -1390,7 +1826,7 @@ impl Writer<Real> for UnitWriter {
     }
 
     fn waiting(&self) -> bool {
-        !self.runs.is_empty() || !self.macros.is_empty() || !self.msls.is_empty()
+        !self.runs.is_empty() || !self.macros.is_empty() || !self.msls.is_empty() || self.swap.due
     }
 
     fn idle(&self) -> bool {
@@ -1414,8 +1850,26 @@ impl Writer<Real> for UnitWriter {
     }
 
     fn compiled(&mut self, unit: usize) {
-        if let Some(compiled) = self.end.compiled.get_mut(unit) {
-            *compiled = true;
+        let Some(key) = self.end.compiled(unit) else {
+            self.swap.look(self.front.db(), self.end.left);
+            return;
+        };
+        // Every unit of the crate compiled: its own queries are done, and a dependent solves
+        // its goals in its own crate's caches. A workspace member's stay, for an edit to read.
+        let db = self.front.db();
+        let krate = db.krate(key);
+        if krate.data(db).origin.is_local() {
+            self.swap.look(db, self.end.left);
+            return;
+        }
+        {
+            let _span = tracing::info_span!(target: "blaze", "solver caches of a finished crate let go").entered();
+            hir::evict::drop_crates_after_store(db, &[krate], false);
+        }
+        // A sealed crate's image is what a build's end writes ([`hir_def::deps::Which::Sealed`]):
+        // one finished is served from it once its arena's bytes pay for the commit ([`Swap`]).
+        if hir_def::deps::sealed(db, krate) {
+            self.swap.finished(db, key, self.end.left);
         }
     }
 
@@ -1431,6 +1885,17 @@ impl Writer<Real> for UnitWriter {
             return Ok(true);
         }
         let Some(lowered) = Arc::get_mut(&mut self.front) else { return Ok(false) };
+        // Finished dependencies served from their images first ([`Swap`]): the runs and loads
+        // below are applied over what that commit left, as over any earlier write's.
+        if std::mem::take(&mut self.swap.due) {
+            if let Err(error) = swap_finished(lowered, &self.job, &mut self.session, &mut self.deps, &mut self.swap) {
+                self.broken = true;
+                return Err(error);
+            }
+            if self.runs.is_empty() && self.macros.is_empty() && self.msls.is_empty() {
+                return Ok(true);
+            }
+        }
         self.ready.clear();
         // alloc: once an apply, the units it writes, named on its `maintain` span
         let touched: Vec<u32> = self
@@ -2509,8 +2974,9 @@ pub(crate) fn cost_key(unit: &Unit, phase: Option<Phase>) -> blaze_graph::Key {
 /// in a directory of more (a package root holding a vendored tree) is sized by what it read.
 const SOURCE_ENTRIES: usize = 50_000;
 
-/// The bytes of Rust source of `unit`'s target, what its phases' memory is predicted from
-/// (`plane::Plane::push_sized`): every `.rs` file where its modules live by Rust's rule. A
+/// The bytes of Rust source of `unit`'s target, what its phases' cost is predicted from while
+/// their kinds never ran (`plane::Plane::push_sized`, [`super::plane::Prior::Rust`]): every
+/// `.rs` file where its modules live by Rust's rule. A
 /// root named `lib.rs`, `main.rs` or `mod.rs` keeps its modules beside it, so its whole
 /// directory; any other (`build.rs`, `tests/it.rs`, `src/bin/tool.rs`) itself and the
 /// directory of its stem (`tests/it/`). Hidden directories and `target` are not read. A
@@ -2568,6 +3034,79 @@ fn dir_source_bytes(
         }
     }
     seen.insert(dir.to_path_buf(), bytes); // alloc: the directory's count, kept for the build
+    bytes
+}
+
+/// The extensions of the source a build script compiles itself or has a build system compile:
+/// C, C++, their headers, assembly, Objective-C, and Rust (a vendored crate a nested
+/// `cargo build` compiles).
+const NATIVE_SOURCE: &[&str] =
+    &["S", "asm", "c", "c++", "cc", "cpp", "cxx", "h", "hh", "hpp", "hxx", "inc", "m", "mm", "rs", "s"];
+
+/// The bytes of source in the package of `run`, a build script's run, outside its Rust
+/// targets: every file of a [`NATIVE_SOURCE`] extension under its manifest's directory but
+/// where the modules of its units in `units` live ([`source_bytes`]'s rule) and cargo's
+/// directories of targets (`src`, `tests`, `benches`, `examples`). What the script compiles
+/// (cubeb-sys' libcubeb, C++ and the Rust of the backend its CMake builds with a nested
+/// `cargo build`: 2.0 MB; libc's, serde's: none), what its run's cost is predicted from
+/// while no run ended ([`super::plane::Prior::Native`]). Hidden directories and `target`
+/// are not read, at most [`SOURCE_ENTRIES`] entries are; a prediction only, never an input
+/// of what is built, so a directory that can't be read counts 0.
+pub(crate) fn native_source_bytes(run: &Unit, units: &blaze_units::query::Units) -> u64 {
+    let Ok(at) = units.packages.binary_search_by(|it| it.id.as_str().cmp(&run.pkg_id)) else {
+        return 0;
+    };
+    let Some(root) = Path::new(&units.packages[at].manifest_path).parent() else { return 0 };
+    // alloc: the package's module places, once a script's run a plan
+    let mut dirs: Vec<PathBuf> =
+        ["src", "tests", "benches", "examples"].iter().map(|it| root.join(it)).collect();
+    let mut files = Vec::new(); // alloc: as `dirs`
+    for unit in units.graph.units.iter().filter(|it| it.pkg_id == run.pkg_id) {
+        let src = unit.target.src_path.as_path();
+        let Some(dir) = src.parent() else { continue };
+        match src.file_name().and_then(|it| it.to_str()) {
+            Some("lib.rs" | "main.rs" | "mod.rs") => dirs.push(dir.to_path_buf()),
+            _ => {
+                files.push(src.to_path_buf());
+                dirs.extend(src.file_stem().map(|stem| dir.join(stem)));
+            }
+        }
+    }
+    let mut bytes = 0u64;
+    let mut entries = 0usize;
+    // Each directory to read, and whether it is where Rust targets' modules live: there its
+    // Rust is theirs, and only its other source the script's.
+    // alloc: a walk's directories, once a run a plan
+    let mut stack = vec![(root.to_path_buf(), dirs.iter().any(|it| it == root))];
+    'walk: while let Some((at, modules)) = stack.pop() {
+        let Ok(read) = std::fs::read_dir(&at) else { continue };
+        for entry in read.flatten() {
+            entries += 1;
+            if entries > SOURCE_ENTRIES {
+                break 'walk;
+            }
+            let Ok(kind) = entry.file_type() else { continue };
+            let path = entry.path(); // alloc: an entry's path, once a run a plan
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if kind.is_dir() {
+                if !name.starts_with('.') && name != "target" {
+                    let modules = modules || dirs.contains(&path);
+                    stack.push((path, modules));
+                }
+                continue;
+            }
+            let extension = path.extension().and_then(|it| it.to_str());
+            let counts = match extension {
+                Some("rs") => !modules && !files.contains(&path),
+                Some(it) => NATIVE_SOURCE.contains(&it),
+                None => false,
+            };
+            if kind.is_file() && counts {
+                bytes += entry.metadata().map_or(0, |it| it.len());
+            }
+        }
+    }
     bytes
 }
 

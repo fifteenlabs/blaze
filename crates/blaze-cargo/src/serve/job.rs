@@ -36,6 +36,8 @@
 
 pub(super) mod doing;
 mod fronts;
+#[blaze::sans_io]
+pub(super) mod kept;
 // The request certificate and its machine, in a crate with no compiler in it (a client alone
 // drives the same machine over a slot): `super::certificate` and `super::request` resolve here.
 use blaze_certify::{certificate, request};
@@ -51,6 +53,15 @@ mod said;
 mod slab;
 #[blaze::sans_io]
 pub(super) mod standing;
+#[blaze::sans_io]
+mod restart;
+mod wide;
+
+/// A gate that never opens ([`restart`]), for the tests' own `Does::Compile`.
+#[cfg(test)]
+pub(super) fn restart_never() -> restart::Restart {
+    restart::Restart::never()
+}
 mod written;
 #[cfg(test)]
 mod tests;
@@ -243,6 +254,9 @@ pub enum Value<S: Steps> {
     /// A phase of a unit's compile before its last, done, and the images it relinked: its
     /// link's, which the loop keeps at once.
     Phase(usize, Vec<Image<S>>),
+    /// The check of this wide unit opened the build's gate ([`restart`]): the daemon stops and
+    /// the client asks the build of a fresh one.
+    Restart(usize),
     Answer(Result<Response, ApiError>),
     /// Answered with these, in order: a [`Work::Doc`]'s pages, warnings and documentation.
     Answers(Result<Vec<Response>, ApiError>),
@@ -345,6 +359,10 @@ pub struct Setup {
     /// The daemon's two stores as its tasks read them, with no pool: each read is one direct
     /// read into the reading task's frame ([`super::direct`]). Every job's input lends it.
     pub stores: Arc<super::direct::Stores>,
+    /// The memory the daemon may hold ([`kept::limit`]): the link images kept between links
+    /// hold a part of it together ([`kept::budget`]), and a build past half of it serves its
+    /// finished dependencies from their images (`unit::Swap`).
+    pub memory: u64,
 }
 
 /// Every fetch of a batch that failed (`failed`, places in `fetches`), as one error: each
@@ -522,6 +540,8 @@ pub(super) enum Does<S: Steps> {
         front: Arc<S::Front>,
         back: Arc<SegQueue<Image<S>>>,
         hops: Arc<[bool]>,
+        /// The gate before the wide units left of a swapped build ([`restart`]).
+        restart: Arc<restart::Restart>,
     },
     Select {
         front: Arc<S::Front>,
@@ -612,13 +632,15 @@ pub(super) enum Does<S: Steps> {
         asked: WriteWait,
     },
     /// One pass of checkout `checkout`'s front-end carry ([`super::front_carry::Carry::run`]):
-    /// the pass and the session taken from `hand`, the tree read through `files`, the store
-    /// through `store` under the task's guard, every write kept for the loop to put.
+    /// the pass and the session taken from `hand`, the tree read through `files`, the home
+    /// store through `stores` by direct reads into the task's frame (the task holds no guard
+    /// and pins no page for its whole run, however long the pass), every write kept for the
+    /// loop to put.
     FrontCarry {
         hand: Arc<Lock<CarryHand>>,
         checkout: String,
         files: blaze_vfs::Reader,
-        store: blaze_cas::Reader,
+        stores: Arc<super::direct::Stores>,
     },
 }
 
@@ -786,8 +808,16 @@ impl<S: Steps> plane::Work for Step<S> {
                 let kept = kept.lock().take();
                 self.settle(steps.lower(input, kept), Value::Lowered)
             }
-            Does::Compile { front, back, hops } => {
+            Does::Compile { front, back, hops, restart } => {
                 let (unit, phase) = Phase::of(arg);
+                if phase == Phase::Bodies && restart.opens(unit, super::unit::swapped()) {
+                    return Some(Did {
+                        outcome: Outcome::Failed {
+                            why: "the daemon stops before it, for a fresh one to build it".to_owned(), // alloc: once a build at most
+                        },
+                        value: Value::Restart(unit),
+                    });
+                }
                 let Readers { this, mut images, .. } = readers;
                 let reader = this.expect("a task that reads is posted with its reader");
                 let stands = phase == Phase::Names && hops.get(unit) == Some(&true);
@@ -1085,7 +1115,7 @@ impl<S: Steps> plane::Work for Step<S> {
                     }
                 }
             }
-            Does::FrontCarry { hand, files, store, .. } => {
+            Does::FrontCarry { hand, files, stores, .. } => {
                 let (state, pass, crates) = {
                     let mut held = hand.lock();
                     (held.state.take(), held.pass.take(), std::mem::take(&mut held.crates))
@@ -1095,17 +1125,17 @@ impl<S: Steps> plane::Work for Step<S> {
                     return self.settle(Err::<(), _>(Failed::Error(error)), |_| Value::FrontCarried);
                 };
                 let start = blaze_profile::clock::mono_ns();
-                let guard = blaze_cas::enter();
-                let reading = blaze_kernel::Reading { reader: store, guard: &guard };
                 let run = || {
-                    let mut overlay = super::front_carry::Overlay::new(&reading);
-                    let ran = super::front_carry::Carry::run(state, pass, files, &mut overlay, &crates);
-                    ran.map(|(carry, built, saved)| CarryOut { carry, built, saved, puts: overlay.into_puts(), ns: 0 })
+                    blaze_mem::frame::current(|frame| {
+                        let reading = super::direct::DirectReading::new(stores, super::direct::Which::Home, frame);
+                        let mut overlay = super::front_carry::Overlay::new(&reading);
+                        let ran = super::front_carry::Carry::run(state, pass, files, &mut overlay, &crates);
+                        ran.map(|(carry, built, saved)| CarryOut { carry, built, saved, puts: overlay.into_puts(), ns: 0 })
+                    })
                 };
                 #[cfg(test)]
                 let run = || super::front_carry::sim::in_task(run);
                 let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
-                drop(guard);
                 // A monotonic clock: the difference is never negative.
                 let ns = blaze_profile::clock::mono_ns().saturating_sub(start).max(0).cast_unsigned();
                 let out = match caught {
@@ -1608,9 +1638,26 @@ fn short(args: &[String]) -> Result<bool, String> {
 
 /// Whether `root_dir` is one later builds are of again, whose last plan and front end are
 /// kept: a checkout's, not the directory of one agent's view (under `views`), which no other
-/// view shares.
-fn lasting(views: &str, root_dir: &str) -> bool {
-    root_dir.strip_prefix(views).is_none_or(|rest| !rest.starts_with('/'))
+/// view shares, nor one inside `outputs`, the build and target directories of the checkouts'
+/// plans: a workspace there is one a build script wrote into its `OUT_DIR` and built by a
+/// nested `cargo build` (cubeb-sys' CMake building cubeb-coreaudio-rs), which nobody edits and
+/// which is built again only when the script runs again. Kept, its front end held a second
+/// database of std and the nested build's crates until the daemon ended: in fifteen's
+/// `-p cubeb-sys`, 3.4 GiB resident (the query tag 2.4, the heap 1.8) once both builds had
+/// ended.
+fn lasting<'a>(views: &str, outputs: impl IntoIterator<Item = &'a str>, root_dir: &str) -> bool {
+    // A directory that is no path (a plan of no disk names none) holds nothing.
+    let inside = |dir: &str| {
+        !dir.is_empty() && root_dir.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/'))
+    };
+    !inside(views) && !outputs.into_iter().any(inside)
+}
+
+/// The build and target directories of every plan `roots` keeps: what [`lasting`] tells a
+/// nested build's workspace by.
+fn plans_outputs<S: Steps>(roots: &Roots<S>) -> impl Iterator<Item = &str> {
+    (roots.plans.iter().flatten())
+        .flat_map(|plan| [plan.units.build_dir.as_str(), plan.units.target_dir.as_str()])
 }
 
 /// Whether `work` builds from the head's last plan when it is of the same view and config. A
@@ -2127,10 +2174,8 @@ struct Paths<S: Steps> {
     /// file is still so is not placed again.
     placed: Vec<Option<Placement>>,
     /// The image kept linked there: moved into the compile that relinks it and back once it
-    /// ends ([`Image`]). Nothing lets one go for memory: the kernel's limit is the ceiling.
-    images: Vec<Option<Image<S>>>,
-    /// How many of `images` are some.
-    kept: u32,
+    /// ends ([`Image`]), unless the kept images' budget lets it go ([`kept`]).
+    images: kept::Shelf<Image<S>>,
     /// The images a unit links beside its planned outputs (a library's doctests, each its own
     /// program, under its runner's `.doctests` directory), by the unit's first output: taken
     /// with that output's, so an edit relinks the one example it changed.
@@ -2141,14 +2186,14 @@ struct Paths<S: Steps> {
 }
 
 impl<S: Steps> Paths<S> {
-    fn new() -> Paths<S> {
+    /// No path yet; the kept images held to `budget` bytes ([`kept::budget`]).
+    fn new(budget: u64) -> Paths<S> {
         Paths {
             ids: HashMap::new_in(Global),
             names: Vec::new(),  // alloc: none until the first path
             files: Vec::new(),  // alloc: none until the first path
             placed: Vec::new(), // alloc: none until the first path
-            images: Vec::new(), // alloc: none until the first path
-            kept: 0,
+            images: kept::Shelf::new(budget),
             extras: HashMap::new_in(Global),
             back: Arc::new(SegQueue::new()), // alloc: once for the daemon's life
         }
@@ -2164,7 +2209,7 @@ impl<S: Steps> Paths<S> {
         self.names.push(name);
         self.files.push(FileName::new(path.trim_start_matches('/')));
         self.placed.push(None);
-        self.images.push(None);
+        self.images.path();
         id
     }
 
@@ -2206,33 +2251,49 @@ impl<S: Steps> Paths<S> {
     }
 
     /// The images kept at `ids`, moved out for a compile; a path with none kept is laid out
-    /// whole by its link ([`super::work::Linking::First`]). The images of compiles that gave
-    /// way come back first.
+    /// whole by its link ([`super::work::Linking::First`]), which is said here for a path whose
+    /// image the budget let go. The images of compiles that gave way come back first, and the
+    /// pass they may call for runs only once `ids`' images are out, so it never lets go of an
+    /// image this link is about to patch.
     fn take_images(&mut self, ids: &[u32]) -> Vec<Image<S>> {
+        let mut back = false;
         while let Some(image) = self.back.pop() {
-            self.keep_one(&[], image);
+            self.keep_one(&[], image, false);
+            back = true;
         }
         let mut images = Vec::new(); // alloc: none unless an image is kept at an output
         let extras = ids.first().and_then(|first| self.extras.get(first));
         for &id in ids.iter().chain(extras.into_iter().flatten()) {
-            if let Some(image) = self.images[id as usize].take() {
-                self.kept -= 1;
-                images.push(image);
+            let (image, let_go) = self.images.take(id);
+            if let_go {
+                tracing::info!(
+                    target: "blaze",
+                    path = &*self.names[id as usize],
+                    budget = self.images.budget(),
+                    "link of a path whose kept image was let go past the kept link images' budget: none is \
+                     kept, so it is laid out whole"
+                );
             }
+            images.extend(image);
+        }
+        if back {
+            self.evict();
         }
         images
     }
 
     /// Images a compile gave back after linking them, kept at their paths, `ids` the unit's
-    /// outputs.
+    /// outputs; then the kept images held to their budget.
     fn keep(&mut self, ids: &[u32], images: Vec<Image<S>>) {
         for image in images {
-            self.keep_one(ids, image);
+            self.keep_one(ids, image, true);
         }
+        self.evict();
     }
 
-    /// `image` kept at its path, rested ([`Kept::rest`]).
-    fn keep_one(&mut self, ids: &[u32], mut image: Image<S>) {
+    /// `image` kept at its path, rested and weighed ([`Kept::rest`], [`Kept::held`]):
+    /// `relinked` when a compile linked it, else as a compile that gave way took it.
+    fn keep_one(&mut self, ids: &[u32], mut image: Image<S>, relinked: bool) {
         image.kept.rest();
         let id = self.find(ids, &image.path);
         if let Some(&first) = ids.first()
@@ -2244,10 +2305,56 @@ impl<S: Steps> Paths<S> {
                 extras.push(id);
             }
         }
-        let id = id as usize;
-        if self.images[id].replace(image).is_none() {
-            self.kept += 1;
+        match relinked {
+            true => self.images.keep(id, image),
+            false => self.images.put_back(id, image),
         }
+    }
+
+    /// Lets go of kept images until they fit their budget ([`kept::Shelf::evict`]): each one
+    /// is dropped there, its memory given back.
+    fn evict(&mut self) {
+        let (held, budget) = (self.images.held(), self.images.budget());
+        if held <= budget {
+            return;
+        }
+        let _span = tracing::info_span!(
+            target: "blaze",
+            "kept link images evict",
+            held,
+            budget,
+            kept = self.images.kept(),
+        )
+        .entered();
+        for gone in self.images.evict() {
+            tracing::info!(
+                target: "blaze",
+                path = &*self.names[gone.id as usize],
+                bytes = gone.bytes,
+                budget,
+                kept = self.images.kept(),
+                "kept link image let go past the kept link images' budget: the next link of it lays it out whole"
+            );
+        }
+        if self.images.held() > budget {
+            tracing::info!(
+                target: "blaze",
+                held = self.images.held(),
+                budget,
+                kept = self.images.kept(),
+                "the kept link images are over their budget with every other let go: the rest are live or the last linked"
+            );
+        }
+    }
+}
+
+impl<S: Steps> kept::Weighed for Image<S> {
+    fn held(&self) -> u64 {
+        self.kept.held()
+    }
+
+    fn live(&self) -> bool {
+        self.kept.live()
     }
 }
 
@@ -2569,7 +2676,7 @@ impl<S: Steps> Jobs<S> {
             hand: Arc::clone(&hand), // clone: a refcount, once a pass
             checkout: of.checkout.clone(), // alloc: the task's span's name, once a pass
             files: w.vfs.reader(),
-            store: w.store.reader(),
+            stores: Arc::clone(&self.setup.stores), // clone: a refcount, once a pass
         };
         // The task is no job's: nothing cancels it but its own end.
         let never = Arc::new(AtomicBool::new(false)); // alloc: once a pass
@@ -2975,6 +3082,8 @@ struct Fetching {
 struct Build<S: Steps> {
     input: JobInput,
     front: Arc<S::Front>,
+    /// The gate before the wide units left of a swapped build ([`restart`]).
+    restart: Arc<restart::Restart>,
     /// The front end's writer: each task that reads it is posted with a reader made from it
     /// then, and a write waits for those readers to end, then runs on a task of its own that
     /// holds the writer ([`Does::Write`]), never on the loop.
@@ -4757,6 +4866,9 @@ impl Batches {
 
 /// The jobs of the session's [`Builder`], as the loop steps them.
 pub struct Jobs<S: Steps> {
+    /// A build's gate opened ([`restart`]): the daemon is to stop, taken by
+    /// [`Jobs::take_restart`].
+    restart_asked: bool,
     setup: Setup,
     asked: Vec<Asked>,
     /// By the slot of their [`JobId`], the session's.
@@ -4952,7 +5064,9 @@ impl<S: Steps> Jobs<S> {
         let run_slots = bits.min(RUN_SLOT_BITS);
         let own = Tagged::new(OWN_SLOT_BITS, OWN_GENERATION_BITS, MemTag::Io)?;
         let runs = Tagged::new(run_slots, bits - run_slots, MemTag::Usercode)?;
+        let paths = Paths::new(kept::budget(setup.memory));
         Ok(Jobs {
+            restart_asked: false,
             setup,
             asked: Vec::new(), // alloc: none until the session asks
             jobs: Table::new(),
@@ -4968,7 +5082,7 @@ impl<S: Steps> Jobs<S> {
             queued: Vec::new(), // alloc: none until an output waits for its path
             patching: HashMap::new_in(Global),
             firsts: Vec::new_in(Global), // alloc: empty, allocates nothing
-            paths: Paths::new(),
+            paths,
             own,
             runs,
             put: blaze_cas::Tickets::default(),
@@ -5022,6 +5136,33 @@ impl<S: Steps> Jobs<S> {
 
     /// Whether no job is under way. What answered jobs left to settle ([`Settling`]) is no
     /// job: [`Jobs::quiet`] asks of it too.
+    /// Whether a build asked the daemon to stop for a fresh one to finish it ([`restart`]):
+    /// once each time it is asked.
+    pub fn take_restart(&mut self) -> bool {
+        std::mem::take(&mut self.restart_asked)
+    }
+
+    /// On the loop: wide unit `unit`'s check opened its build's gate ([`restart`]). The build's
+    /// client is told the daemon stops, and asks the build again of a fresh one; the loop
+    /// stops the daemon ([`Jobs::take_restart`]).
+    fn restart_before(&mut self, w: &mut World<'_, S>, node: NodeId, unit: usize) {
+        let Some(id) = self.batches.job_of(node) else { return };
+        let Some(job) = self.jobs.get_mut(key_of(id)) else { return };
+        let named = match &job.stage {
+            Stage::Units(build) => unit_of(&build.input.units, unit).map(|it| it.package_id),
+            _ => None,
+        };
+        // alloc: once a build at most
+        let doing = format!(
+            "restarting before the check of {}: only the units with most of the build below them \
+             are left, and a fresh daemon builds them over a front end that holds nothing else",
+            named.as_deref().unwrap_or("a wide unit"),
+        );
+        crate::serve::said::logged!(INFO, "blaze serve: {doing}");
+        w.said.push(Said::Report(id, Response::Stopping { doing }));
+        self.restart_asked = true;
+    }
+
     pub fn idle(&self) -> bool {
         self.jobs.is_empty() && self.asked.is_empty()
     }
@@ -5339,6 +5480,10 @@ impl<S: Steps> Jobs<S> {
             return;
         }
         let request = w.plane.open(w.now, keep_going, idle);
+        // cargo's `-j N`: at most N of the build's tasks at once, as N rustc processes are.
+        if let Some(jobs) = self.jobs.get(key_of(id)).and_then(|job| jobs_asked(&job.work)) {
+            w.plane.cap(w.now, request, jobs);
+        }
         if let Some(job) = self.jobs.get_mut(key_of(id)) {
             job.request = Some(request);
             job.opening();
@@ -5478,7 +5623,8 @@ impl<S: Steps> Jobs<S> {
                     .unwrap_or_else(|| format!("{}/{:x}", setup.views, opened.view.root)),
             },
         };
-        let root = lasting(&setup.views, &root_dir).then(|| roots.intern(&root_dir));
+        let root = lasting(&setup.views, plans_outputs(roots), &root_dir)
+            .then(|| roots.intern(&root_dir));
         // clone: the config owns its mounts, once per view
         let mut mounts =
             vec![Mount { at: root_dir.clone(), origin: Origin::View, under: String::new() }];
@@ -6338,12 +6484,12 @@ impl<S: Steps> Jobs<S> {
     }
 
     /// Job `id`'s write, its readers all gone, posted as a task of a plane request of its own
-    /// holding the writer ([`Does::Write`]), as a kept front end's store is. The plane admits
-    /// it by threads as any task: the job's held tasks (`Build::held`) are Running to the plane
-    /// and hold threads, so when they hold every one the write never starts and the build
-    /// stalls (open, 2026-11-13; `a_query_applies_its_views_writes_on_a_write_task_in_a_frame_over_many_seeds`
-    /// pins the seeds). Its value
-    /// comes back to [`Jobs::wrote`]. A task the plane refuses gives the writer back, and the
+    /// holding the writer ([`Does::Write`]), as a kept front end's store is. It is admitted
+    /// against [`Pool::Io`]'s threads, not the worker pool's: the job's held tasks
+    /// (`Build::held`) are Running to the plane and take worker threads until the write is
+    /// applied, so a write admitted by worker threads never starts once they take every one.
+    /// It still runs on the worker pool, in a frame, as any task that reads a front end
+    /// (the plane's `Threads::post`). Its value comes back to [`Jobs::wrote`]. A task the plane refuses gives the writer back, and the
     /// job fails naming the refusal.
     fn send_write(&mut self, w: &mut World<'_, S>, id: JobId) {
         let Some(job) = self.jobs.get_mut(key_of(id)) else { return };
@@ -6356,7 +6502,7 @@ impl<S: Steps> Jobs<S> {
         let mut fresh = w.plane.fresh(1, name.len(), 0);
         let write = w.plane.push_free(
             &mut fresh,
-            node(NodeKind::Names, &name, &[], Pool::Work, None),
+            node(NodeKind::Names, &name, &[], Pool::Io, None),
             one(kinds::FRONT_WRITE),
         );
         let asked = build.writer.write_wait();
@@ -6701,6 +6847,7 @@ impl<S: Steps> Jobs<S> {
                 self.compiled(w, node, unit, result);
             }
             Value::Phase(unit, images) => self.keep_images(node, unit, images),
+            Value::Restart(unit) => self.restart_before(w, node, unit),
             Value::Evaluated(result) => {
                 let Some(id) = self.batches.job_of(node) else { return };
                 let Some(job) = self.jobs.get_mut(key_of(id)) else { return };
@@ -6896,7 +7043,12 @@ impl<S: Steps> Jobs<S> {
                     job.stage = Stage::Fetch(fetching);
                     return;
                 }
-                if !ok {
+                // A fetch whose task succeeded can still fail to mount (`Jobs::did`,
+                // `Value::Fetched`): that failure is in `fetch_failed`, which this batch emptied
+                // of its places when it began, so an entry now is this batch's. Taken as the
+                // fetch's failure; left out, the view was opened again without the mount and
+                // the load asked for the same place again, a loop said in place of the cause.
+                if !ok || self.fetch_failed.contains_key(&fetching.fetches[place].at) {
                     // Kept going: the batch's other fetches settle too, and the job ends once
                     // with every failure, not the first (lane earlyfail: a blaze without `net`
                     // said one missing package a run).
@@ -7074,7 +7226,28 @@ impl<S: Steps> Jobs<S> {
             Planned::Needs(fetches) => {
                 let Some(job) = self.jobs.get_mut(key_of(id)) else { return };
                 let mut wanted = Vec::with_capacity(fetches.len());
+                // The places this one answer asks for: a place it names twice (two packages of
+                // one git checkout, as a load before `Fetch::ask_once` named them) is one
+                // fetch, never a loop. Only a place an earlier answer of this view asked for,
+                // which was fetched and mounted since, is asked again.
+                let mut batch: Vec<Fetch> = Vec::with_capacity(fetches.len()); // alloc: once per batch of fetches
                 for fetch in fetches {
+                    match batch.iter().find(|it| it.at == fetch.at) {
+                        Some(asked) if *asked == fetch => continue,
+                        Some(asked) => {
+                            let error = ApiError::new(
+                                // alloc: an error, once
+                                format!(
+                                    "the load asked for two different fetches at {}: {} ({:?}) and {} ({:?})",
+                                    fetch.at, asked.what, asked.kind, fetch.what, fetch.kind
+                                ),
+                                Some(fetch.at.clone()), // clone: an error, once
+                            );
+                            self.end(w, id, false, Some(error));
+                            return;
+                        }
+                        None => batch.push(fetch.clone()), // clone: one fetch, once per batch
+                    }
                     // clone: each place asked, once per source
                     if !prep.asked.insert(fetch.at.clone()) {
                         let error = ApiError::new(
@@ -7583,6 +7756,7 @@ impl<S: Steps> Jobs<S> {
             packs: super::packs::of_request(cargo.is_none_or(|it| it.prebuilt)),
             body_marks,
             reads: Arc::clone(&self.setup.stores), // clone: a refcount, once per view
+            memory: self.setup.memory,
         };
         // Asked as the view is lowered, so it is in by the time the units are built.
         job.look = w.std.look_again(w.effects);
@@ -8302,6 +8476,13 @@ impl<S: Steps> Jobs<S> {
             _ if hops.get(at) == Some(&true) => STANDS,
             _ => super::unit::phases(kind, unit),
         };
+        let wide_at_once = match wide::at_once(&input.config.invocation.env) {
+            Ok(it) => it,
+            Err(what) => {
+                self.end(w, id, false, Some(ApiError::new(what, None)));
+                return;
+            }
+        };
         // Each built unit's last node, by its place after the batch's first; `u32::MAX` for one
         // not built. A unit's first node waits for the last of each unit it depends on.
         let mut last = vec![u32::MAX; all.len()]; // alloc: once per build
@@ -8330,12 +8511,62 @@ impl<S: Steps> Jobs<S> {
         let count = u32::try_from(units_of.len()).expect("under 2^32 nodes");
         let mut nodes = w.plane.fresh(count, names, all_deps);
         let first = nodes.first();
+        // The wide units' codegens, each waiting for the one so many before it ([`wide`]).
+        let codegen_of = |at: usize| {
+            let phases = phases_of(at, &all[at]);
+            let index = phases.iter().position(|it| *it == Phase::Codegen)?;
+            Some(NodeId(first.0 + last[at] + 1 - phases.len() as u32 + index as u32))
+        };
+        let wide::Chains { after: chained, wide: is_wide } = match wide_at_once {
+            // alloc: once per build, a link and a flag a unit
+            None => wide::Chains { after: vec![None; all.len()], wide: vec![false; all.len()] },
+            Some(at_once) => {
+                // alloc: once per build, each unit's dependencies
+                let unit_deps: Vec<Vec<usize>> = all
+                    .iter()
+                    .map(|unit| unit.dependencies.iter().map(|dep| dep.index).collect())
+                    .collect();
+                // alloc: once per build, a flag a unit
+                let codegen: Vec<bool> =
+                    (0..all.len()).map(|at| last[at] != u32::MAX && codegen_of(at).is_some()).collect();
+                let chains = wide::chains(&unit_deps, &codegen, at_once);
+                let mut wide = String::new(); // alloc: once per build, a line of the log
+                for (unit, waits) in all.iter().zip(&chains.after) {
+                    let Some(waits) = waits else { continue };
+                    node_name(&mut name, unit, &packages);
+                    let unit = name.clone(); // alloc: once a wide unit, its name in the log
+                    node_name(&mut name, &all[*waits as usize], &packages);
+                    wide.push_str(if wide.is_empty() { "" } else { ", " });
+                    wide.push_str(&format!("{unit} after {name}")); // alloc: once a wide unit
+                }
+                if !wide.is_empty() {
+                    crate::serve::said::logged!(INFO,
+                        "blaze serve: wide units' checks and codegens one after another, {at_once} at once: {wide}",
+                    );
+                }
+                chains
+            }
+        };
+        let restart = match restart::on(&input.config.invocation.env) {
+            // A unit settles on the loop by its compile ([`Jobs::compiled`]); a build script's
+            // run, by its own end, is no unit the gate waits for.
+            Ok(true) => restart::Restart::of(&is_wide, |at| {
+                last[at] != u32::MAX && all[at].mode != UnitMode::RunCustomBuild
+            }),
+            Ok(false) => restart::Restart::never(),
+            Err(what) => {
+                self.end(w, id, false, Some(ApiError::new(what, None)));
+                return;
+            }
+        };
+        let restart = Arc::new(restart); // alloc: once per build
         // alloc: a deps buffer, once per build, reused by every unit
         let mut deps = Vec::new();
         let mut next = first.0;
-        // Each unit's source bytes, what its phases' memory is predicted from
-        // (`Plane::push_sized`): a stat of each `.rs` file under its modules' directories,
-        // once a directory, named so its time is its own (rule 16).
+        // Each unit's source bytes, what its nodes' cost is predicted from while their kinds
+        // never ran (`plane::Prior`): a stat of each `.rs` file under its modules'
+        // directories, once a directory, and of a script's run the native source of its
+        // package (`unit::native_source_bytes`), named so its time is its own (rule 16).
         //
         // Read once a plan of a checkout, not once a build: the walk is of every unit's
         // directories (the standard library's and every dependency's among them: thousands
@@ -8370,21 +8601,16 @@ impl<S: Steps> Jobs<S> {
                 unit.dependencies.iter().map(|dep| NodeId(first.0 + last[dep.index as usize])),
             );
             let phases = phases_of(at, unit);
-            if phases.is_empty() {
-                let task = Task::Loop { kind: loops::SCRIPT_RUN };
-                let learn = super::unit::cost_key(unit, None);
-                w.plane.push_learned(
-                    &mut nodes,
-                    node(NodeKind::ScriptRun, &name, &deps, Pool::Work, None),
-                    task,
-                    learn,
-                );
-                next += 1;
-                continue;
-            }
+            let script = phases.is_empty();
+            // A unit's Rust source, or for a script's run the source its package holds outside
+            // its Rust targets: what its nodes cost while their kinds never ran
+            // ([`super::plane::Prior`]).
             let source = match sizes[at] {
                 u64::MAX => {
-                    let read = sizing.in_scope(|| super::unit::source_bytes(unit, &mut seen));
+                    let read = sizing.in_scope(|| match script {
+                        true => super::unit::native_source_bytes(unit, &input.units),
+                        false => super::unit::source_bytes(unit, &mut seen),
+                    });
                     // Never the mark of a unit not sized: one of that many bytes reads again.
                     sizes[at] = read.min(u64::MAX - 1);
                     sized += 1;
@@ -8392,6 +8618,19 @@ impl<S: Steps> Jobs<S> {
                 }
                 kept => kept,
             };
+            if script {
+                let task = Task::Loop { kind: loops::SCRIPT_RUN };
+                let learn = super::unit::cost_key(unit, None);
+                w.plane.push_script(
+                    &mut nodes,
+                    node(NodeKind::ScriptRun, &name, &deps, Pool::Work, None),
+                    task,
+                    learn,
+                    source,
+                );
+                next += 1;
+                continue;
+            }
             let base = next;
             let of = |phase: Phase| {
                 let index = phases
@@ -8405,7 +8644,19 @@ impl<S: Steps> Jobs<S> {
                     deps.clear();
                     match phase {
                         Phase::Names => {}
-                        Phase::Bodies | Phase::Codegen => deps.push(of(Phase::Names)),
+                        // A wide unit's check waits for the codegen of the wide unit before
+                        // it in the chain, and its codegen for its check ([`wide`]).
+                        Phase::Bodies => {
+                            deps.push(of(Phase::Names));
+                            deps.extend(chained[at].and_then(|it| codegen_of(it as usize)));
+                        }
+                        Phase::Codegen => {
+                            deps.push(of(Phase::Names));
+                            match is_wide[at] && phases.contains(&Phase::Bodies) {
+                                true => deps.push(of(Phase::Bodies)),
+                                false => deps.extend(chained[at].and_then(|it| codegen_of(it as usize))),
+                            }
+                        }
                         Phase::Link => deps.extend([of(Phase::Bodies), of(Phase::Codegen)]),
                         Phase::Store => deps.push(NodeId(base + index as u32 - 1)),
                     }
@@ -8456,7 +8707,12 @@ impl<S: Steps> Jobs<S> {
         // clone: refcounts, once per build
         let work = Step::of(
             &cancelled,
-            Does::Compile { front: front.clone(), back: self.paths.back.clone(), hops },
+            Does::Compile {
+                front: front.clone(),
+                back: self.paths.back.clone(),
+                hops,
+                restart: restart.clone(), // clone: a refcount, once per build
+            },
         );
         let units = &input.units;
         let package_of = {
@@ -8530,6 +8786,7 @@ impl<S: Steps> Jobs<S> {
             refused: None,
             fresh: fresh_units,
             verdicts,
+            restart,
             whole: picked.is_none() && !applying,
             applying: applying.then_some(Applying { left: count, failed: false, first: None }),
             made_wait: (count > 0).then(|| {
@@ -8826,6 +9083,7 @@ impl<S: Steps> Jobs<S> {
         if let Stage::Units(build) = &mut job.stage
             && let Some(verdict) = build.verdicts.get_mut(unit)
         {
+            build.restart.settled(unit);
             *verdict = match compiled.ok {
                 true => Verdict::Done,
                 false => Verdict::Failed {
@@ -11254,7 +11512,7 @@ fn answer<S: Steps>(job: &Job<S>, paths: &Paths<S>, steps: &Arc<S>) -> Result<St
         Work::Tables => {
             // alloc: once per tables job
             let images: Vec<(&'static str, u64, u64)> =
-                paths.images.iter().flatten().flat_map(|it| it.kept.tables()).collect();
+                paths.images.iter().flat_map(|it| it.kept.tables()).collect();
             Does::Tables { front: lowered()?, images }
         }
         Work::Trace(_) => {
@@ -11358,6 +11616,24 @@ fn run_named<S: Steps>(job: &Job<S>, node: NodeId) -> String {
 /// `--fail-fast` (the CLI's `Flags::fail_fast`), so one run shows every error; `--keep-going`
 /// and `--no-fail-fast` are accepted and change nothing. A request with no cargo arguments
 /// keeps going too.
+/// cargo's `-j N`/`--jobs N` of the job's cargo arguments, when N is a whole number above 0:
+/// how many of its tasks run at once on the work pool ([`super::plane::Plane::cap`]). cargo's
+/// negative `-j` (the cores less that many) and `default` set no cap here.
+fn jobs_asked(work: &Work) -> Option<u32> {
+    let args = &targets_of(work)?.cargo.as_ref()?.args;
+    let mut words = args.iter().map(String::as_str);
+    while let Some(word) = words.next() {
+        let value = match word {
+            "-j" | "--jobs" => words.next(),
+            _ => word.strip_prefix("--jobs=").or_else(|| word.strip_prefix("-j")),
+        };
+        if let Some(value) = value {
+            return value.parse::<u32>().ok().filter(|it| *it > 0);
+        }
+    }
+    None
+}
+
 fn keeps_going(work: &Work) -> bool {
     !targets_of(work)
         .and_then(|it| it.cargo.as_ref())

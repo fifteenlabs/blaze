@@ -365,7 +365,7 @@ mod global {
 
     use blaze_mem::Tag;
 
-    use super::{Counting, count, sampled, signed};
+    use super::{Counting, count, sampled, sampled::Keep, signed};
 
     /// What [`Counting`] asks of the allocator under it to name the holder of a block: the
     /// blaze-mem tag whose task allocated it, kept apart so that a free, on any thread, finds
@@ -514,26 +514,29 @@ mod global {
             let lifted = sampled::lift(ptr);
             // SAFETY: the caller upholds `realloc`'s contract for `ptr`, `layout` and `new_size`.
             let new = unsafe { self.0.realloc_for(Self::running(), ptr, layout, new_size) };
-            sampled::land(lifted, ptr, new);
-            if !new.is_null() {
-                // SAFETY: `new` is the live block the realloc gave.
-                let now = unsafe { self.holder(new) };
-                match now == was {
-                    true => count(was, signed(new_size) - signed(layout.size()), new),
-                    false => {
-                        count(was, -signed(layout.size()), std::ptr::null_mut());
-                        count(now, signed(new_size), new);
-                    }
+            if new.is_null() {
+                sampled::land(lifted, ptr, new, Keep::ALL);
+                return new;
+            }
+            // SAFETY: `new` is the live block the realloc gave.
+            let now = unsafe { self.holder(new) };
+            // The samples land before the count, which may sample the block again: a block its
+            // holder keeps keeps what it held of them ([`Keep::resized`]), and one that changed
+            // holders is counted, and sampled, as a fresh block of `new_size`, so keeps none.
+            match now == was {
+                true => {
+                    sampled::land(lifted, ptr, new, Keep::resized(layout.size(), new_size));
+                    count(was, signed(new_size) - signed(layout.size()), new);
+                }
+                false => {
+                    sampled::land(lifted, ptr, new, Keep::NONE);
+                    count(was, -signed(layout.size()), std::ptr::null_mut());
+                    count(now, signed(new_size), new);
                 }
             }
             new
         }
     }
-
-                    
-
-        
-    
 }
 
 /// How far a thread's bytes for its account may move before they are charged to it: the
@@ -1135,6 +1138,193 @@ mod tests {
         // SAFETY: a valid layout, freed at once.
         unsafe { TAGGED.dealloc(TAGGED.alloc(small), small) };
         assert_eq!((heap(Tag::Fuzz), heap(Tag::Api)), (fuzz, api));
+    }
+
+    thread_local! {
+        /// The test this thread's samples are kept for ([`held_by`]); 0: none.
+        static SAMPLING_FOR: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// The first word of a sample [`keep_held`] put.
+    const HELD_MARK: u64 = 0x4e1d_0000_5a3b_0000;
+
+    /// The heap sampler of these tests: a thread's samples kept under its test's id with their
+    /// weight, as the profiler keeps them (`blaze_profile::heap`), less the stack.
+    fn keep_held(sampled: HeapSampled) {
+        let id = SAMPLING_FOR.try_with(Cell::get).unwrap_or(0);
+        if id != 0 {
+            sampled::put(sampled.block, [HELD_MARK, id, sampled.weight].into_iter());
+        }
+    }
+
+    /// From here this thread's samples are kept for the test `id`.
+    fn sample_for(id: u64) {
+        sampled::keep();
+        sample_heap_with(keep_held);
+        SAMPLING_FOR.with(|it| it.set(id));
+    }
+
+    /// The weights of the test `id`'s samples still held: the bytes its blocks hold, by them.
+    fn held_by(id: u64) -> u64 {
+        let mut held = 0;
+        sampled::each(|words| {
+            if words[..2] == [HELD_MARK, id] {
+                held += words[2];
+            }
+        });
+        held
+    }
+
+    fn layout(size: usize) -> Layout {
+        Layout::from_size_align(size, 16).expect("a test's layout")
+    }
+
+    /// A vector grown by doubling to 64 MiB and then shrunk to its 4 KiB holds 4 KiB, and its
+    /// samples weigh about that: a block that shrinks keeps each sample with the chance its new
+    /// size is of its old. Before, a shrunk block kept every sample it took growing, and
+    /// fifteen's cold builds read 10-19 GiB held at `flatten_in` and `pass_on` of a 33-40 GiB
+    /// heap. 32 such blocks hold 128 KiB: two samples weigh far more, and 32 x 64 MiB is what
+    /// was kept before.
+    #[test]
+    #[allow(unsafe_code, reason = "drives a GlobalAlloc by hand")]
+    fn a_block_grown_by_doubling_then_shrunk_keeps_samples_of_its_size() {
+        static PLAIN: Counting<std::alloc::System> = Counting(std::alloc::System);
+        std::thread::spawn(|| {
+            let mut kept = Vec::with_capacity(32); // alloc: the test's blocks, before sampling
+            sample_for(1);
+            for round in 0..32 {
+                let mut size = 64;
+                // SAFETY: a valid layout; each realloc below is of the live block, its layout.
+                let mut block = unsafe { PLAIN.alloc(layout(size)) };
+                while size < 64 * MB {
+                    // SAFETY: `block` is live, of `size` bytes.
+                    block = unsafe { PLAIN.realloc(block, layout(size), size * 2) };
+                    assert!(!block.is_null(), "std's allocator grew a test block");
+                    size *= 2;
+                }
+                if round == 0 {
+                    // The sampler ran: grown, it is held at its size, within a sample.
+                    let grown = held_by(1);
+                    assert!(grown.abs_diff(64 * MB as u64) <= SAMPLE_EVERY as u64, "{grown} held");
+                }
+                // SAFETY: `block` is live, of `size` bytes.
+                block = unsafe { PLAIN.realloc(block, layout(size), 4096) };
+                assert!(!block.is_null(), "std's allocator shrank a test block");
+                kept.push(block);
+            }
+            let held = held_by(1);
+            assert!(held <= 2 * SAMPLE_EVERY as u64, "{} MiB held by 128 KiB", held >> 20);
+            for block in kept {
+                // SAFETY: each block is live, of 4096 bytes.
+                unsafe { PLAIN.dealloc(block, layout(4096)) };
+            }
+            assert_eq!(held_by(1), 0, "a freed block's samples go");
+        })
+        .join()
+        .expect("the test's thread");
+    }
+
+    /// A block that a task of another tag reallocates moves to it and is counted, and sampled,
+    /// as a fresh block of its new size there: its old samples go. Before, they moved with it
+    /// beside the new ones, and the block was held twice. Diagnostics and Chunks: tags nothing
+    /// else in this binary's tests runs tasks of.
+    #[test]
+    #[allow(unsafe_code, reason = "drives a GlobalAlloc by hand")]
+    fn a_block_that_changes_holders_is_sampled_once_as_a_fresh_block() {
+        static TAGGED: Counting<Labelled> = Counting(Labelled);
+        std::thread::spawn(|| {
+            sample_for(2);
+            let made = 64 * MB;
+            // SAFETY: a valid layout; the block is reallocated and freed below.
+            let block =
+                blaze_mem::frame::task(Tag::Diagnostics, |_| unsafe { TAGGED.alloc(layout(made)) });
+            let first = held_by(2);
+            assert!(first.abs_diff(made as u64) <= SAMPLE_EVERY as u64, "{first} held");
+            let grown = made + 4096;
+            // SAFETY: `block` is live, of `made` bytes.
+            let block = blaze_mem::frame::task(Tag::Chunks, |_| unsafe {
+                TAGGED.realloc(block, layout(made), grown)
+            });
+            let moved = held_by(2);
+            assert!(
+                moved.abs_diff(grown as u64) <= 2 * SAMPLE_EVERY as u64,
+                "{} MiB held by a block of 64 MiB",
+                moved >> 20
+            );
+            // SAFETY: `block` is live, of `grown` bytes.
+            unsafe { TAGGED.dealloc(block, layout(grown)) };
+            assert_eq!(held_by(2), 0, "a freed block's samples go");
+        })
+        .join()
+        .expect("the test's thread");
+    }
+
+    /// Through any mix of allocations, reallocs up and down, and frees, the held samples'
+    /// weights summed track the bytes held: summed over 40 readings, the two are within 20%
+    /// (128 blocks of 64 B to 16 MiB, about 140 MiB held, 35 samples a reading). Before, a
+    /// block kept what it took in every growth through its shrinks, and the samples weighed
+    /// about twice what was held.
+    #[test]
+    #[allow(unsafe_code, reason = "drives a GlobalAlloc by hand")]
+    fn held_samples_weigh_what_the_blocks_hold_through_any_reallocs() {
+        static PLAIN: Counting<std::alloc::System> = Counting(std::alloc::System);
+        const BLOCKS: usize = 128;
+        std::thread::spawn(|| {
+            let mut rng = SplitMix64::new(15);
+            let size = |rng: &mut SplitMix64| {
+                let base = 64usize << rng.below(18);
+                base + rng.index(base)
+            };
+            // alloc: the test's blocks, before sampling
+            let mut blocks: Vec<Option<(*mut u8, usize)>> = vec![None; BLOCKS];
+            sample_for(3);
+            let (mut held, mut live, mut now) = (0u64, 0u64, 0u64);
+            for step in 1..=40_000 {
+                let at = rng.index(BLOCKS);
+                blocks[at] = match blocks[at] {
+                    None => {
+                        let bytes = size(&mut rng);
+                        // SAFETY: a valid layout; the block is freed at its slot's turn.
+                        let block = unsafe { PLAIN.alloc(layout(bytes)) };
+                        assert!(!block.is_null(), "std's allocator made a test block");
+                        now += bytes as u64;
+                        Some((block, bytes))
+                    }
+                    Some((block, bytes)) if rng.one_in(4) => {
+                        // SAFETY: `block` is live, of `bytes`.
+                        unsafe { PLAIN.dealloc(block, layout(bytes)) };
+                        now -= bytes as u64;
+                        None
+                    }
+                    Some((block, bytes)) => {
+                        let to = size(&mut rng);
+                        // SAFETY: `block` is live, of `bytes`.
+                        let block = unsafe { PLAIN.realloc(block, layout(bytes), to) };
+                        assert!(!block.is_null(), "std's allocator resized a test block");
+                        now = now - bytes as u64 + to as u64;
+                        Some((block, to))
+                    }
+                };
+                if step % 1000 == 0 {
+                    held += held_by(3);
+                    live += now;
+                }
+            }
+            let ratio = held as f64 / live as f64;
+            assert!(
+                (0.8..1.25).contains(&ratio),
+                "{} MiB held by the samples, {} MiB by the blocks, summed over the readings",
+                held >> 20,
+                live >> 20
+            );
+            for (block, bytes) in blocks.into_iter().flatten() {
+                // SAFETY: each block is live, of its bytes.
+                unsafe { PLAIN.dealloc(block, layout(bytes)) };
+            }
+            assert_eq!(held_by(3), 0, "a freed block's samples go");
+        })
+        .join()
+        .expect("the test's thread");
     }
 
     const MB: usize = 1 << 20;

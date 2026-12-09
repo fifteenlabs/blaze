@@ -260,3 +260,157 @@ fn the_compiled_stage_is_the_runtime_body_unless_more_is_asked() {
         }
     });
 }
+
+/// How many entries of the optimized body query the arenas of `db`'s snapshot hold.
+fn optimized_in_arenas(db: &TestDB) -> usize {
+    let memo = blaze_memo::Database::memo(db);
+    memo.arenas().map(|it| memo.entries(it, providers::optimized_mir_body_query::KIND_NAME)).sum()
+}
+
+/// The invariant: a body optimized for a pass over the snapshot (`Db::in_pass`, a unit's
+/// codegen) is the pass's own entry, freed with the pass: after the pass no arena holds it,
+/// and the arenas hold no more bytes than before it (a second pass, once the first warmed what
+/// optimizing reads of the arenas, leaves them as they were). Kept in the body's crate's arena,
+/// as every body optimized for codegen was until 2026-11-22, it stayed for the daemon's life:
+/// gigabytes a unit in a cold build of fifteen. The control: asked through the database
+/// itself, the body is its arena's entry, and the same body.
+#[test]
+fn a_body_optimized_for_a_pass_is_freed_with_the_pass() {
+    let fx = fixture::db(BODIES);
+    let _ = fx.only_file();
+    let db = fx.into_db();
+    let at = MirOptions::at(MirOptLevel::Release);
+    let pass = |db: &TestDB| -> (usize, usize) {
+        let pass = db.in_pass();
+        blaze_memo::attach(&pass, || {
+            let closes: InferBodyId<'_> = function(&pass, "closes").into();
+            let body = providers::optimized_mir_body_query(&pass, closes, at)
+                .expect("the optimized body of `closes`");
+            let kept = pass.pass().expect("a pass's database");
+            assert_eq!(
+                kept.entries(providers::optimized_mir_body_query::KIND_NAME),
+                1,
+                "the pass keeps the body it optimized"
+            );
+            (body.basic_blocks.len(), kept.held())
+        })
+    };
+    let (blocks, _) = pass(&db);
+    assert_eq!(optimized_in_arenas(&db), 0, "a body optimized for a pass is in an arena after it");
+    let held = blaze_memo::Database::memo(&db).held();
+    let (again, in_pass) = pass(&db);
+    assert_eq!(again, blocks, "the body optimized again by another pass is the same");
+    assert!(in_pass > 0, "the pass held what it computed");
+    assert_eq!(
+        blaze_memo::Database::memo(&db).held(),
+        held,
+        "the arenas grew by what a pass computed for itself"
+    );
+    assert_eq!(optimized_in_arenas(&db), 0);
+    blaze_memo::attach(&db, || {
+        let closes: InferBodyId<'_> = function(&db, "closes").into();
+        let body = providers::optimized_mir_body_query(&db, closes, at)
+            .expect("the optimized body of `closes`, through the database");
+        assert_eq!(body.basic_blocks.len(), blocks, "the pass's body is the database's");
+    });
+    assert_eq!(optimized_in_arenas(&db), 1, "the control: through the database, its arena's");
+}
+
+/// A body whose optimizing resolves trait methods: a generic call the inliner looks through.
+const SOLVES: &str = r#"
+//- minicore: sized, copy, clone
+pub trait Twice { fn twice(&self) -> Self; }
+impl<T: Clone> Twice for T { fn twice(&self) -> T { self.clone() } }
+fn pick<T: Twice>(x: &T) -> T { x.twice() }
+pub fn dup(a: u32) -> u32 { pick(&a) }
+"#;
+
+/// The invariant: the trait solver's goals a pass solves (optimizing a body for codegen) are
+/// cached under the pass, and let go when it drops: kept with their crate's, a codegen walk's
+/// goals stayed until the build's end, the largest heap left once its bodies went with the
+/// pass. The next pass gives the same body.
+#[test]
+fn the_goals_a_pass_solves_are_let_go_with_the_pass() {
+    // With read lists kept, as a build's database keeps them: a goal is shared only with its reads.
+    let fx = fixture::db_with_reads(SOLVES);
+    let _ = fx.only_file();
+    let db = fx.into_db();
+    let at = MirOptions::at(MirOptLevel::Release);
+    let mut blocks = Vec::new();
+    for round in 0..2 {
+        let pass = db.in_pass();
+        let serial = pass.pass().expect("a pass's database").serial();
+        blaze_memo::attach(&pass, || {
+            let closes: InferBodyId<'_> = function(&pass, "dup").into();
+            let body = providers::optimized_mir_body_query(&pass, closes, at)
+                .expect("the optimized body of `dup`");
+            blocks.push(body.basic_blocks.len());
+        });
+        // The first pass solves what the body's inference and optimizing ask; the second finds
+        // the inference in its arena and may solve nothing.
+        if round == 0 {
+            assert!(
+                hir_ty::evict::solver_caches_of_pass(serial) > 0,
+                "the pass solved no goal in a cache of its own"
+            );
+        }
+        drop(pass);
+        assert_eq!(
+            hir_ty::evict::solver_caches_of_pass(serial),
+            0,
+            "the goals the pass solved outlived it"
+        );
+    }
+    assert_eq!(blocks[0], blocks[1]);
+}
+
+/// How many entries of the query named `kind` the arenas of `db`'s snapshot hold.
+fn in_arenas(db: &TestDB, kind: &str) -> usize {
+    let memo = blaze_memo::Database::memo(db);
+    memo.arenas().map(|it| memo.entries(it, kind)).sum()
+}
+
+/// The invariant: what codegen asks per instance (a type's layout, and as it, the impl method a
+/// call resolves to and a type's fact) is the pass's own where its arena does not hold it
+/// already, and freed with the pass. Homed in the crate of the type or the method, as they
+/// were until 2026-11-24, every unit's instances stayed in their crates' arenas for the build:
+/// 16 GiB of arenas of crates already served from their images (turso_core 3.0 GiB: 119 k
+/// layouts, 106 k impl method lookups, 160 k type facts) when fifteen's cold build was killed
+/// at 84 GiB (bcold63). A second pass lays them out the same; the control: asked through the
+/// database, they are arena entries.
+#[test]
+fn the_layouts_a_pass_asks_are_its_own() {
+    let fx = fixture::db(SOLVES);
+    let _ = fx.only_file();
+    let db = fx.into_db();
+    let layouts = hir_ty::layout::layout_of_ty_query::KIND_NAME;
+    let lay_out = |db: &TestDB| -> Vec<String> {
+        let dup = function(db, "dup");
+        let def: InferBodyId<'_> = dup.into();
+        let env = ParamEnvAndCrate {
+            param_env: db.trait_environment(def.generic_def(db)),
+            krate: dup.module(db).krate(db),
+        }
+        .store();
+        let body = db.mir_body(def).expect("the MIR of `dup`");
+        body.locals
+            .iter()
+            .map(|(_, local)| format!("{:?}", hir_ty::layout::layout_of_ty_query(db, local.ty, env).map(|it| it.size)))
+            .collect()
+    };
+    let pass = |db: &TestDB| -> (Vec<String>, usize) {
+        let pass = db.in_pass();
+        blaze_memo::attach(&pass, || {
+            let laid = lay_out(&pass);
+            (laid, pass.pass().expect("a pass's database").entries(layouts))
+        })
+    };
+    let (laid, in_pass) = pass(&db);
+    assert!(in_pass > 0, "the pass laid out no type");
+    assert_eq!(in_arenas(&db, layouts), 0, "a layout the pass asked is in an arena after it");
+    let (again, _) = pass(&db);
+    assert_eq!(again, laid, "another pass lays the types out the same");
+    let through_db = blaze_memo::attach(&db, || lay_out(&db));
+    assert_eq!(through_db, laid, "the pass's layouts are the database's");
+    assert!(in_arenas(&db, layouts) > 0, "the control: through the database, its arena's");
+}

@@ -787,6 +787,15 @@ keeps the global heap", by function (`blaze explain memory`, `memory_held`). A f
 load, and the eight of the block's bucket; a bucket that is full loses the sample, which only
 lowers a site.
 
+A realloc keeps the sum an estimate of the bytes held, as if each block were a fresh
+allocation of its size (`sampled::Keep`): a block that grows keeps its samples and its growth
+is sampled as an allocation, one that shrinks keeps each sample with the chance its new size is
+of its old, and one that moves to a task of another tag is sampled afresh and keeps none. Before
+2026-11-23 a shrunk block kept every sample it took growing: a vector doubled to 64 MiB and
+shrunk to its 4 KiB read 64 MiB held, and fifteen's cold builds read 10-19 GiB at `flatten_in`
+and `pass_on` of a 33-40 GiB heap. A row's `bytes` stays the weight it was sampled with, and
+its `block_bytes` the block's size then; a `site`'s sum is the estimate, not one row.
+
 | column | type | |
 |---|---|---|
 | build_id | u64? | the build its block was allocated in, or null |

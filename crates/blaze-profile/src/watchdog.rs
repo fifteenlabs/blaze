@@ -99,6 +99,17 @@ impl Watchdog {
         Duration::from_nanos(self.bound_ns)
     }
 
+    /// The process was continued after a stop (SIGCONT) at `now_ns`: a quiet stretch under way
+    /// starts there. A stopped process runs nothing, so the stop is no stall: a build paused
+    /// off AC by a power guard for three hours was failed as stalled 310 s after its continue,
+    /// its wait counted from before the stop (fifteen's lever1, 2026-11-26).
+    pub fn continued(&mut self, now_ns: u64) {
+        if self.quiet_since.is_some() {
+            self.quiet_since = Some(now_ns);
+            self.said = false;
+        }
+    }
+
     /// One turn: `now_ns` on the loop's clock, `progress` the counts, `busy` whether the
     /// daemon's threads have work under way. `Some` once a stretch in which no count moved
     /// reaches the bound, and not again until progress resumes.
@@ -311,6 +322,26 @@ impl std::error::Error for Stall {}
 
 #[cfg(test)]
 mod tests {
+
+    /// A stop's length is not counted: a stretch quiet before the stop starts again at the
+    /// continue and is said only a bound after it.
+    #[test]
+    fn a_continue_starts_the_quiet_stretch_again() {
+        let sec = 1_000_000_000u64;
+        let mut watchdog = Watchdog::new(Duration::from_secs(120));
+        let progress = Progress { jobs: 3, ..Progress::default() };
+        assert_eq!(watchdog.tick(0, progress, true), None);
+        assert_eq!(watchdog.tick(60 * sec, progress, true), None);
+        // Stopped from 60 s to 3 h, continued.
+        watchdog.continued(3 * 3600 * sec);
+        assert_eq!(watchdog.tick(3 * 3600 * sec + 10 * sec, progress, true), None);
+        let quiet = watchdog.tick(3 * 3600 * sec + 120 * sec, progress, true);
+        assert_eq!(quiet.map(|it| it.for_ns), Some(120 * sec));
+        // Without the continue the same looks would have said it at once.
+        let mut uncontinued = Watchdog::new(Duration::from_secs(120));
+        assert_eq!(uncontinued.tick(0, progress, true), None);
+        assert!(uncontinued.tick(3 * 3600 * sec + 10 * sec, progress, true).is_some());
+    }
     use std::sync::{Arc, Barrier};
 
     use blaze_core::lock::{Lock, Signal};

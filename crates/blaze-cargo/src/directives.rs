@@ -30,8 +30,10 @@ use std::path::{Path, PathBuf};
 
 /// The system's directories of libraries, which the linker searches anyway: naming one adds
 /// nothing a script could not link already. The Nix store is the closure a script's tools
-/// come from; Homebrew's prefixes and Apple's SDKs are where a Mac's libraries are.
-pub const SYSTEM: [&str; 11] = [
+/// come from; Homebrew's prefixes and Apple's SDKs are where a Mac's libraries are. Homebrew's
+/// `opt` links lead into its `Cellar`, where `pkg-config` names a library's directory itself
+/// (lzma-sys: `/opt/homebrew/Cellar/xz/5.8.3/lib`).
+pub const SYSTEM: [&str; 13] = [
     "/usr/lib",
     "/usr/lib64",
     "/usr/local/lib",
@@ -40,7 +42,9 @@ pub const SYSTEM: [&str; 11] = [
     "/nix/store",
     "/opt/homebrew/lib",
     "/opt/homebrew/opt",
+    "/opt/homebrew/Cellar",
     "/usr/local/opt",
+    "/usr/local/Cellar",
     "/Library/Developer/CommandLineTools/SDKs",
     "/Applications/Xcode.app/Contents/Developer/Platforms",
 ];
@@ -471,6 +475,16 @@ mod tests {
                 "cargo:rustc-flags=-L /etc -lfoo",
             ]
         );
+    }
+
+    /// `pkg-config` names a Homebrew library by its keg in the `Cellar`, where the `opt` link
+    /// leads (lzma-sys with Homebrew's xz): a directory of the system's libraries like the link.
+    #[test]
+    fn link_search_into_homebrews_cellar_is_the_systems() {
+        let stdout = "cargo:rustc-link-search=native=/opt/homebrew/Cellar/xz/5.8.3/lib\n\
+                      cargo:rustc-link-search=native=/usr/local/Cellar/xz/5.8.3/lib\n\
+                      cargo:rustc-link-search=native=/opt/homebrew/../../etc\n";
+        assert_eq!(refused_lines(stdout), ["cargo:rustc-link-search=native=/opt/homebrew/../../etc"]);
     }
 
     #[test]

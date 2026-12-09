@@ -219,3 +219,38 @@ fn only_a_crate_that_can_name_the_trait_and_the_type_is_asked() {
     assert_eq!(holders(b, Some(d)), vec![main]);
     assert_eq!(holders(c, Some(b)), vec![main]);
 }
+
+/// A dependency named only by what another crate's macro writes among the items of a
+/// constant's body is loaded, as rustc loads it: icu_collator fills its data provider in a
+/// `const _: () = { .. }` with icu_collator_data's macros, which alone name icu_locale_fallback,
+/// and without that crate's impls `<LocaleLikelySubtagsLanguageV1 as DynamicDataMarker>::
+/// DataStruct` in its `FALLBACKER` did not normalize.
+#[test]
+fn a_dependency_a_macro_names_in_a_constants_body_is_loaded() {
+    let db = fixture::db(
+        r#"
+//- /fallback.rs crate:fallback
+pub trait Marker { type Data; }
+pub struct Likely;
+impl Marker for Likely { type Data = u8; }
+//- /data.rs crate:data
+#[macro_export]
+macro_rules! impl_data {
+    ($name:ident) => {
+        pub struct $name;
+        impl $name {
+            pub const N: <fallback::Likely as fallback::Marker>::Data = 0;
+        }
+    };
+}
+//- /main.rs crate:main deps:data,fallback
+const _: () = {
+    data::impl_data!(Baked);
+};
+"#,
+    )
+    .into_db();
+    let (main, fallback) = (crate_named(&db, "main"), crate_named(&db, "fallback"));
+    let loaded = loaded_crates(&db, main);
+    assert!(loaded.contains(&fallback), "main loads {loaded:?}");
+}

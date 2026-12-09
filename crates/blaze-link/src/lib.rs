@@ -51,6 +51,7 @@ mod sanitize;
 mod shape;
 mod stage;
 mod state;
+pub mod staticlib;
 mod step;
 mod symbols;
 mod table;

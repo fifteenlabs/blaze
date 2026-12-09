@@ -25,6 +25,9 @@ pub struct Handle {
     /// The store's own directory under `root` ([`Store::dir`]): what tells a layer's store
     /// from the home's when both share a driver.
     dir: FileName,
+    /// Whether a caller waits for its puts to be durable and asks the daemon's loop, which
+    /// alone commits, to flush now ([`Handle::ask_commit`]).
+    commit_asked: std::sync::atomic::AtomicBool,
 }
 
 static INSTALLED: OnceLock<Handle> = OnceLock::new();
@@ -39,7 +42,13 @@ impl Handle {
     pub fn new(store: &mut Store, root: PathBuf) -> Handle {
         let writer = blaze_core::lock::Lock::new("cas.handle.writer", store.writer());
         // clone: once a handle, a name
-        Handle { reader: store.reader(), writer, root, dir: store.dir().clone() }
+        Handle {
+            reader: store.reader(),
+            writer,
+            root,
+            dir: store.dir().clone(),
+            commit_asked: std::sync::atomic::AtomicBool::new(false),
+        }
     }
 
     /// Makes `handle` the process's, for [`Handle::installed`]. A process has one store, so a
@@ -152,6 +161,18 @@ impl Handle {
     /// Whether the put that got `ticket` is durable.
     pub fn durable(&self, ticket: Ticket) -> bool {
         self.reader.durable(ticket)
+    }
+
+    /// Asks the daemon's loop to flush the store at its next turn: a caller off the loop that
+    /// waits for its puts to be durable ([`Handle::durable`]) and cannot wait for the loop's
+    /// own reasons to commit. The loop takes the ask ([`Handle::take_commit_ask`]).
+    pub fn ask_commit(&self) {
+        self.commit_asked.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether a commit was asked since the last take ([`Handle::ask_commit`]); takes it.
+    pub fn take_commit_ask(&self) -> bool {
+        self.commit_asked.swap(false, std::sync::atomic::Ordering::AcqRel)
     }
 
     /// Where `file`, one of the store's ([`Pinned::file`]), is on this machine.

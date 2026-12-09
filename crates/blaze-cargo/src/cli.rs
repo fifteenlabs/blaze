@@ -762,12 +762,13 @@ fn cargo(asked: &Invocation, began: Option<blaze_thin::handover::Began>) -> i32 
     };
     let connecting =
         tracing::info_span!(target: "blaze", "client: connect to the daemon").entered();
+    let start = match asked.flags.no_prebuilt {
+        true => Start::IfMissingNoPrebuilt,
+        false => Start::IfMissing,
+    };
     let connected = match began {
         Some(began) => resume::client(began).map(Some).map_err(anyhow::Error::msg),
-        None => daemon::connect(match asked.flags.no_prebuilt {
-            true => Start::IfMissingNoPrebuilt,
-            false => Start::IfMissing,
-        }),
+        None => daemon::connect(start),
     };
     drop(connecting);
     let mut client = match connected {
@@ -829,17 +830,27 @@ fn cargo(asked: &Invocation, began: Option<blaze_thin::handover::Began>) -> i32 
                 // `test` runs its executables while the build goes on.
                 true => live::drive(&mut client, asked, &place, request, shown, started, to_screen),
                 false => {
-                    let then = drive(
-                        &mut client,
-                        asked,
-                        &place,
-                        request,
-                        shown,
-                        started,
-                        &mut out,
-                        &mut to_screen,
-                        &mut test::Spawned,
-                    );
+                    let mut restarts = 0;
+                    let then = loop {
+                        let then = drive(
+                            &mut client,
+                            asked,
+                            &place,
+                            request.clone(), // clone: the request, once a daemon that builds it
+                            shown,
+                            started,
+                            &mut out,
+                            &mut to_screen,
+                            &mut test::Spawned,
+                        );
+                        if !matches!(then, Ok(Then::Restart)) || restarts == RESTARTS_MOST {
+                            break then;
+                        }
+                        restarts += 1;
+                        if let Err(what) = restarted(&mut client, start) {
+                            break Err(io::Error::other(what));
+                        }
+                    };
                     drop(to_screen);
                     then
                 }
@@ -853,17 +864,27 @@ fn cargo(asked: &Invocation, began: Option<blaze_thin::handover::Began>) -> i32 
         }
         false => {
             let mut screen = screen;
-            drive(
-                &mut client,
-                asked,
-                &place,
-                request,
-                shown,
-                started,
-                &mut out,
-                &mut screen,
-                &mut test::Spawned,
-            )
+            let mut restarts = 0;
+            loop {
+                let then = drive(
+                    &mut client,
+                    asked,
+                    &place,
+                    request.clone(), // clone: the request, once a daemon that builds it
+                    shown,
+                    started,
+                    &mut out,
+                    &mut screen,
+                    &mut test::Spawned,
+                );
+                if !matches!(then, Ok(Then::Restart)) || restarts == RESTARTS_MOST {
+                    break then;
+                }
+                restarts += 1;
+                if let Err(what) = restarted(&mut client, start) {
+                    return refused(&what, color);
+                }
+            }
         }
     };
     let mut err = io::stderr().lock();
@@ -884,6 +905,11 @@ fn cargo(asked: &Invocation, began: Option<blaze_thin::handover::Began>) -> i32 
     }
     match then {
         Ok(Then::Exit(code)) => code,
+        Ok(Then::Restart) => {
+            let what = format!("the daemon stopped for a fresh one {RESTARTS_MOST} times and the build is not done");
+            let _ = err.write_all(say::error(&what, color).as_bytes());
+            Exit::Failed.code()
+        }
         Ok(Then::Exec(exec)) => {
             drop(out);
             run::exec(
@@ -1134,6 +1160,30 @@ pub enum Then {
     Exec(run::Exec),
     /// `check --fix`: what the check said, for its suggestions to be made.
     Fix(fix::Found),
+    /// The daemon stopped while the build ran, for a fresh one to finish it
+    /// (`serve::job::restart`): the same request is asked again of a daemon started anew.
+    Restart,
+}
+
+/// How many times one command asks its build again of a fresh daemon ([`Then::Restart`]): a
+/// daemon restarts a build only once it made progress, and this bounds a daemon that would
+/// stop every build it is asked.
+const RESTARTS_MOST: u32 = 4;
+
+/// After the daemon stopped for a fresh one to finish the build ([`Then::Restart`]): waits for
+/// it to hang up once its state is durable, and connects to (starting) a new one.
+fn restarted(client: &mut blaze_api::client::Client, start: Start) -> Result<(), String> {
+    // Its stop writes its image and flushes its stores before it hangs up; a fresh daemon
+    // started meanwhile waits for its lock.
+    _ = client.until_hung_up(daemon::REPLACING);
+    match daemon::connect(start) {
+        Ok(Some(fresh)) => {
+            *client = fresh;
+            Ok(())
+        }
+        Ok(None) => Err("the daemon stopped for a fresh one to finish the build, and none could be started".to_owned()),
+        Err(error) => Err(format!("{error:#}")),
+    }
 }
 
 /// The request sent and its responses printed, then what `run` or `test` runs after it.
@@ -1178,8 +1228,18 @@ pub fn drive<A: Api, O: Write, S: show::Sink, P: Programs>(
     // A `wait` row owned by the daemon (`owned_by = 'the daemon'`), so `blaze slow` follows
     // the critical path across it into the daemon's answer; the ad hoc span above stays for
     // the timeline.
+    // The daemon stopped while it built, for a fresh one to finish the build: what it says
+    // after that (its build's end, cut short) is not the build's.
+    let mut stopped: Option<String> = None;
     let called = blaze_graph::wait::wait_for_daemon("the daemon's answer to the request", || {
         api.call(request, |response, more| {
+        if let ResponseRef::Stopping { doing } = &response {
+            stopped.get_or_insert_with(|| (*doing).to_owned()); // alloc: once a restart
+            return;
+        }
+        if stopped.is_some() {
+            return;
+        }
         if let ResponseRef::Diagnostic(diagnostic) = &response {
             if let Some(counted) = &mut counted {
                 counted.add(diagnostic);
@@ -1241,6 +1301,14 @@ pub fn drive<A: Api, O: Write, S: show::Sink, P: Programs>(
     drop(waiting);
     if let Some(error) = unwritten {
         return Err(error);
+    }
+    if let Some(doing) = stopped {
+        let _ = called;
+        printer.flush()?;
+        // alloc: once a restart
+        let note = format!("blaze: the daemon stopped, {doing}; asking the build of a fresh daemon\n");
+        printer.err().write_all(note.as_bytes())?;
+        return Ok(Then::Restart);
     }
     let ok = match called {
         // A build that left units unchecked behind a failure failed: the exit status is of what

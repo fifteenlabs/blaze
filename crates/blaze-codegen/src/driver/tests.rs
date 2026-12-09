@@ -1278,6 +1278,29 @@ fn a_release_build_summarizes_decides_and_keeps_by_imports() {
     assert_eq!(again.functions, cold.functions);
 }
 
+/// A release build lets each function's IR go once it is summarized and builds it again for its
+/// compile, after every summary is in, as it does for a function whose summary the store gave:
+/// no IR is held across the imports' decision (slackdb's 133,583 release functions held about
+/// 4 GiB there, bcold60).
+#[test]
+fn a_release_build_builds_each_function_again_for_its_compile() {
+    let (program, policy) = (program(), policy(OptLevel::O3, Mode::Output));
+    let machine = Machine::default();
+    let cold = build(&program, &machine, &policy, &Memo::new(), &Store::default()).unwrap();
+    let (prepared, summarized, emitted) = (
+        machine.prepared.load(Ordering::Relaxed),
+        machine.summarized.load(Ordering::Relaxed),
+        machine.emitted.load(Ordering::Relaxed),
+    );
+    assert_eq!(summarized, 5);
+    assert!(emitted > 0);
+    assert_eq!(prepared, summarized + emitted, "an IR for each summary and one for each compile");
+    // Built again, each the same.
+    let again =
+        build(&program, &Machine::default(), &policy, &Memo::new(), &Store::default()).unwrap();
+    assert_eq!(again.functions, cold.functions);
+}
+
 /// An edit of 4 renames 4 and not its caller 2, whose key takes it by its interface: the
 /// summary 2's imports are decided by is of 2 calling the new 4, never the stored one of 2
 /// calling the old.

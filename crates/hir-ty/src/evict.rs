@@ -18,6 +18,12 @@ pub fn drop_solver_caches(db: &Db, crates: &[Crate], all: bool) -> usize {
     crate::next_solver::interner::drop_shared_solver_caches(db, crates, all)
 }
 
+/// How many of the trait solver's shared caches hold goals pass `pass` solved
+/// ([`blaze_memo::Pass::serial`]): none once the pass has dropped. For tests.
+pub fn solver_caches_of_pass(pass: u64) -> usize {
+    crate::next_solver::interner::tls_cache_scopes_of_pass(pass)
+}
+
 /// Frees every table the trait solver's interner indexes grew out of whose grace has passed
 /// (every task that may have been probing it has ended): how many. A table is otherwise freed
 /// only as some index grows again, so after a build's last doublings about half of what the

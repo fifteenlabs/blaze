@@ -774,3 +774,75 @@ fn a_call_resolved_to_another_impl_changes_the_identity() {
     let other = identity(&IMPL_SCRIPT.replace("pub type Chosen = A;", "pub type Chosen = B;"));
     assert_ne!(first, other, "which impl a call resolves to is in the identity");
 }
+
+/// The shape of toml's `DeValue` (system-deps 7 in tdlib-rs's build script): a table's drop
+/// reaches the value's drop glue, whose `Array` variant reaches the array's drop, which reaches
+/// itself (the array's elements are values) before it reaches the table's drop, the head of the
+/// cycle, through the later `Table` variant. All of it generic over an allocator, as `Vec` and
+/// `BTreeMap` are.
+const SELF_FIRST: &str = r#"
+//- /build.rs crate:build_script deps:std,core
+use core::ptr;
+
+pub struct Global;
+
+pub struct Spanned<T> {
+    pub span: usize,
+    pub value: T,
+}
+
+pub enum Cow<'a> {
+    Borrowed(&'a str),
+    Owned(String),
+}
+
+pub struct Array<T, A> {
+    items: *mut T,
+    len: usize,
+    alloc: A,
+}
+
+impl<T, A> Drop for Array<T, A> {
+    fn drop(&mut self) {
+        unsafe { ptr::drop_in_place(self.items) }
+    }
+}
+
+pub struct Map<K, V, A> {
+    keys: *mut K,
+    values: *mut V,
+    alloc: A,
+}
+
+impl<K, V, A> Drop for Map<K, V, A> {
+    fn drop(&mut self) {
+        unsafe {
+            ptr::drop_in_place(self.keys);
+            ptr::drop_in_place(self.values);
+        }
+    }
+}
+
+pub enum DeValue<'i> {
+    String(Cow<'i>),
+    Integer(i64),
+    Array(Array<Spanned<DeValue<'i>>, Global>),
+    Table(Map<Spanned<Cow<'i>>, Spanned<DeValue<'i>>, Global>),
+}
+
+fn main() {
+    let table: Option<Map<Spanned<Cow<'static>>, Spanned<DeValue<'static>>, Global>> = None;
+    drop(table);
+    println!("cargo:rustc-cfg=parsed");
+}
+"#;
+
+/// A cycle of summaries whose member reaches itself before it reaches the cycle's head settles:
+/// the member's own reentry starts from its last round's value, not from the cycle's initial
+/// summary each round (tdlib-rs's build script: `summary_in` of `BTreeMap<Spanned<Cow<str>>,
+/// Spanned<DeValue>, Global>`'s drop did not settle in 200 rounds, its member `Vec<Spanned<
+/// DeValue>, Global>`'s drop moving every round).
+#[test]
+fn a_summary_cycle_whose_member_reaches_itself_before_its_head_settles() {
+    pure(SELF_FIRST, Effects::PRINT, &[]);
+}

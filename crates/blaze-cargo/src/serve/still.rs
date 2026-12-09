@@ -139,6 +139,14 @@ impl Stillness {
         Turn::Still { quiet_ns, why }
     }
 
+    /// The process was continued after a stop at `now_ns`: a still stretch under way starts
+    /// there, as the stall watchdog's does (`blaze_profile::Watchdog::continued`).
+    pub(super) fn continued(&mut self, now_ns: u64) {
+        if self.since.is_some() {
+            self.since = Some(now_ns);
+        }
+    }
+
     /// Starts over: what the loop found still had nothing to name.
     pub(super) fn reset(&mut self) {
         self.since = None;

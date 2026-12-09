@@ -897,8 +897,8 @@ fn body(db: &Db, own: &Knob) -> u32 {
     });
     let reads = reads.expect("the fixture keeps read lists");
     let mut trace = Vec::new_in(Global);
-    for read in reads.rows() {
-        let knob = match *read {
+    for read in reads.flat(db) {
+        let knob = match read {
             blaze_memo::Read::Input { fact, .. } => knob_named(fact.id),
             blaze_memo::Read::Query { .. } => None,
         };

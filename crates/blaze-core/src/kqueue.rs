@@ -931,22 +931,19 @@ impl Kqueue {
         loop {
             let Some(listening) = self.listens.get(listen) else { return };
             let tag = listening.tag;
-            let accepted = listening.listener.accept().and_then(|socket| {
+            let accepted = listening.listener.accept(|socket| {
                 socket.set_nonblocking(true)?;
-                no_sigpipe(socket.fd())?;
-                Ok(socket)
+                no_sigpipe(socket.fd())
             });
             match accepted {
-                Ok(socket) => {
+                Ok(Some(socket)) => {
                     let conn = self.adopt(socket);
                     self.ready.push(Completion { tag, done: Done::Accepted { conn } });
                 }
+                // A connection whose peer is gone, dropped; the listen goes on.
+                Ok(None) => {}
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => return,
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
-                    ) => {}
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) => {
                     // A failure ends the listen.
                     self.end_listen(listen);
@@ -1899,6 +1896,68 @@ mod tests {
         let root = dir("tcp");
         round_trip(&root, Address::Tcp("127.0.0.1:0".parse().unwrap()));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A client that hangs up before its connection is accepted costs only that connection,
+    /// and the listen serves the client after it: what that client sent is read. On macOS the
+    /// accepted socket of a Unix peer already gone refuses its options with `EINVAL`, which
+    /// ended the listen; a TCP one may be accepted, and reads as hung up.
+    fn a_peer_gone_before_its_accept(root: &Path, at: Address) {
+        use std::io::Write as _;
+        let mut driver = Kqueue::new(root, 1).unwrap();
+        driver.submit(&mut vec![Effect::Listen { at: at.clone(), tag: Tag(1) }]);
+        let connect: Box<dyn Fn() -> Box<dyn std::io::Write>> = match at {
+            Address::Tcp(_) => {
+                let bound = driver.listens.iter().find_map(|(_, it)| it.listener.local_addr());
+                let bound = bound.expect("the TCP listen is made and bound");
+                Box::new(move || Box::new(std::net::TcpStream::connect(bound).unwrap()))
+            }
+            Address::Unix(name) => {
+                let path = root.join(name.as_str());
+                Box::new(move || Box::new(std::os::unix::net::UnixStream::connect(&path).unwrap()))
+            }
+            other => panic!("{other:?}"),
+        };
+        drop(connect());
+        let mut served = connect();
+        served.write_all(b"hi").unwrap();
+        let mut effects = Vec::new();
+        let (mut accepted, mut read) = (Vec::new(), Vec::new());
+        run_until_idle(&mut driver, &mut effects, |done, effects| match (done.tag.0, done.done) {
+            (1, Done::Accepted { conn }) => {
+                let tag = Tag(100 + accepted.len() as u64);
+                accepted.push(conn);
+                effects.push(Effect::Recv { conn, most: 64, into: Vec::new(), tag });
+            }
+            (1, Done::Unlistened) | (_, Done::HungUp) => {}
+            (tag @ 100.., Done::Read(bytes)) => {
+                let conn = accepted[(tag - 100) as usize];
+                effects.push(Effect::Hangup { conn, tag: Tag(2) });
+                if bytes == b"hi" {
+                    effects.push(Effect::Unlisten { tag: Tag(1) });
+                }
+                read.push(bytes);
+            }
+            (tag, other) => panic!("{tag}: {other:?}"),
+        })
+        .expect("the effects end");
+        assert!(read.contains(&b"hi".to_vec()), "the client after is served: {read:?}");
+        assert!(read.iter().all(|it| it == b"hi" || it.is_empty()), "{read:?}");
+        assert_eq!(read.len(), accepted.len());
+        assert!(driver.conns.is_empty() && driver.listens.is_empty());
+        assert!(driver.owners.slab.is_empty(), "every registration ends with what it was of");
+    }
+
+    #[test]
+    fn a_unix_peer_gone_before_its_accept_costs_only_its_connection() {
+        let root = dir("gone-unix");
+        a_peer_gone_before_its_accept(&root, Address::Unix(name("s")));
+    }
+
+    #[test]
+    fn a_tcp_peer_gone_before_its_accept_costs_only_its_connection() {
+        let root = dir("gone-tcp");
+        a_peer_gone_before_its_accept(&root, Address::Tcp("127.0.0.1:0".parse().unwrap()));
     }
 
     #[test]

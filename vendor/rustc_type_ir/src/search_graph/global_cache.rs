@@ -8,8 +8,7 @@ use derive_where::derive_where;
 use blaze_core::lock::Lock;
 use rustc_hash::FxBuildHasher;
 
-use super::{AvailableDepth, Cx, NestedGoals, RequiredDepth};
-use crate::data_structures::HashMap;
+use super::{AvailableDepth, Cx, NestedGoals, PathsToNested, RequiredDepth};
 use crate::search_graph::EvaluationResult;
 
 /// One published result of a goal. Never changed once published: a later result of the same
@@ -32,8 +31,92 @@ pub(super) struct CacheData<'a, X: Cx> {
     pub(super) result: X::Result,
     pub(super) required_depth: RequiredDepth,
     pub(super) encountered_overflow: bool,
-    pub(super) nested_goals: &'a NestedGoals<X>,
+    pub(super) nested_goals: CachedNested<'a, X>,
 }
+
+/// The nested goals of a row as the cache keeps them: the goals sorted by their hash, and
+/// each one's paths beside it; 5 bytes a goal where the evaluation's map took about 18 (a
+/// 4-byte input and its paths in an 8-byte bucket and a control byte, at most 7/8 of the
+/// buckets full, often half). A goal's nested goals hold every goal below it in a cycle, so a
+/// goal k levels above a cycle of n keeps the n again, and so does each level between:
+/// slackdb's codegen walk kept 178 M of them in 1.08 M rows, 2 GiB as maps (s62, s65).
+struct NestedRow<X: Cx> {
+    inputs: Box<[X::Input]>,
+    paths: Box<[PathsToNested]>,
+}
+
+impl<X: Cx> NestedRow<X> {
+    fn of(nested_goals: &NestedGoals<X>) -> NestedRow<X> {
+        let mut nested: Vec<(u64, X::Input, PathsToNested)> =
+            nested_goals.iter().map(|(input, paths)| (hash_of(&input), input, paths)).collect();
+        // Equal hashes are adjacent whatever their order among themselves.
+        nested.sort_unstable_by_key(|it| it.0);
+        NestedRow {
+            inputs: nested.iter().map(|it| it.1).collect(),
+            paths: nested.iter().map(|it| it.2).collect(),
+        }
+    }
+}
+
+/// The nested goals of a cache row ([`CacheData::nested_goals`]): read as a [`NestedGoals`]
+/// is.
+pub(super) struct CachedNested<'a, X: Cx> {
+    inputs: &'a [X::Input],
+    paths: &'a [PathsToNested],
+}
+
+impl<X: Cx> Clone for CachedNested<'_, X> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<X: Cx> Copy for CachedNested<'_, X> {}
+
+impl<X: Cx> std::fmt::Debug for CachedNested<'_, X> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_map().entries(self.iter()).finish()
+    }
+}
+
+impl<'a, X: Cx> CachedNested<'a, X> {
+    pub(super) fn is_empty(&self) -> bool {
+        self.inputs.is_empty()
+    }
+
+    /// Whether `input` is one of them: a binary search by hash, then those of its hash
+    /// compared by value.
+    pub(super) fn contains(&self, input: X::Input) -> bool {
+        let hash = hash_of(&input);
+        let from = self.inputs.partition_point(|it| hash_of(it) < hash);
+        self.inputs[from..].iter().take_while(|it| hash_of(*it) == hash).any(|it| *it == input)
+    }
+
+    /// Each goal with its paths, in no order a caller may rely on.
+    pub(super) fn iter(&self) -> CachedIter<'a, X> {
+        CachedIter { inputs: self.inputs.iter(), paths: self.paths.iter() }
+    }
+}
+
+/// [`CachedNested::iter`].
+pub(super) struct CachedIter<'a, X: Cx> {
+    inputs: std::slice::Iter<'a, X::Input>,
+    paths: std::slice::Iter<'a, PathsToNested>,
+}
+
+impl<X: Cx> Iterator for CachedIter<'_, X> {
+    type Item = (X::Input, PathsToNested);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        Some((*self.inputs.next()?, *self.paths.next()?))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inputs.size_hint()
+    }
+}
+
+impl<X: Cx> ExactSizeIterator for CachedIter<'_, X> {}
 
 /// The goals solved and their results, each goal and each distinct result interned as a `u32`,
 /// read and written through `&self` by any number of threads.
@@ -84,14 +167,12 @@ pub struct GlobalCache<X: Cx> {
     rows: Chunked<OnceLock<Row<X>>>,
     /// The first row index no writer has claimed.
     next_row: AtomicU64,
-    /// The non-empty nested goals of rows, by `Row::nested_goals` minus one.
-    nested_goals: Chunked<OnceLock<NestedGoals<X>>>,
+    /// The non-empty nested goals of rows, by `Row::nested_goals` minus one ([`NestedRow`]).
+    nested_goals: Chunked<OnceLock<NestedRow<X>>>,
     next_nested: AtomicU64,
     /// By goal: held while publishing one of its rows, with the row and nested-goal indices
     /// its holder hands out.
     writers: OnceLock<Slice<Writer>>,
-    /// What a row without nested goals has.
-    no_nested_goals: NestedGoals<X>,
 }
 
 /// How many threads write a cache at once: what its writer locks and its interned tables'
@@ -135,7 +216,6 @@ impl<X: Cx> GlobalCache<X> {
             nested_goals: Chunked::new(),
             next_nested: AtomicU64::new(0),
             writers: OnceLock::new(),
-            no_nested_goals: NestedGoals { nested_goals: HashMap::with_hasher(FxBuildHasher) },
         }
     }
 
@@ -150,6 +230,7 @@ impl<X: Cx> GlobalCache<X> {
         let EvaluationResult { encountered_overflow, required_depth, heads, nested_goals, result } =
             evaluation_result;
         debug_assert!(heads.is_empty());
+        let nested_goals = NestedRow::of(&nested_goals);
         let goal = self.goals.intern(input);
         let index = self.results.intern(result);
         let depth = u32::try_from(required_depth.0).expect("a solver depth past `u32::MAX`");
@@ -170,7 +251,7 @@ impl<X: Cx> GlobalCache<X> {
             let prev = *self.results.get(cx.get_tracked(&prev.result));
             assert_eq!(prev, result, "{input:?}");
         }
-        let nested_goals = match nested_goals.is_empty() {
+        let nested_goals = match nested_goals.inputs.is_empty() {
             true => 0,
             false => {
                 let raw = claimed.nested_goals.take(&self.next_nested);
@@ -202,7 +283,7 @@ impl<X: Cx> GlobalCache<X> {
         cx: X,
         input: X::Input,
         available_depth: AvailableDepth,
-        mut candidate_is_applicable: impl FnMut(&NestedGoals<X>) -> bool,
+        mut candidate_is_applicable: impl FnMut(CachedNested<'a, X>) -> bool,
     ) -> Option<CacheData<'a, X>> {
         let goal = self.goals.find(&input)?;
         if let Some(row) =
@@ -269,14 +350,17 @@ impl<X: Cx> GlobalCache<X> {
         )
     }
 
-    fn nested_goals_of(&self, row: &Row<X>) -> &NestedGoals<X> {
+    fn nested_goals_of(&self, row: &Row<X>) -> CachedNested<'_, X> {
         match row.nested_goals.checked_sub(1) {
-            None => &self.no_nested_goals,
-            Some(raw) => self
-                .nested_goals
-                .get(raw)
-                .and_then(OnceLock::get)
-                .expect("nested goals named before they were published"),
+            None => CachedNested { inputs: &[], paths: &[] },
+            Some(raw) => {
+                let row = self
+                    .nested_goals
+                    .get(raw)
+                    .and_then(OnceLock::get)
+                    .expect("nested goals named before they were published");
+                CachedNested { inputs: &row.inputs, paths: &row.paths }
+            }
         }
     }
 

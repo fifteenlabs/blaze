@@ -48,6 +48,7 @@ pub use def_id::*;
 pub use features::Features;
 pub use generic_arg::*;
 pub use interner::*;
+pub use opaque_variances::opaque_args_rustc_lacks;
 pub use opaques::*;
 pub use predicate::*;
 pub use region::*;

@@ -2,7 +2,7 @@
 
 use std::{
     ffi::{OsStr, OsString},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 #[expect(
@@ -82,7 +82,6 @@ fn unit(pkg: &str, target: Target, mode: Mode, deps: &[usize]) -> Unit {
 /// The directories of the builds these tests lower ([`super::portable::Places`]): the
 /// workspace at `/w`, its build directory in it, the daemon's own under `/s`.
 fn test_places() -> super::portable::Places {
-    use std::path::Path;
     super::portable::Places::new(
         "/w",
         "/w/target",
@@ -360,6 +359,33 @@ fn a_failed_script_says_what_cargo_says() {
         .expect("it logged an error");
     assert_eq!(report.flat(), "z-sys can't find zlib\n  `ZLIB_DIR` is not set\n  fix: nix develop");
     assert_eq!(report.rule.as_deref(), Some("llvm:pin"));
+}
+
+/// A script's `cargo` by name is blaze's, asking the daemon that runs the script: the tools
+/// first on `PATH` (once, ahead of the job's) and `BLAZE_HOME` the daemon's over the job's; a
+/// daemon of the default home changes `PATH` alone.
+#[test]
+fn a_scripts_cargo_by_name_is_blaze_asking_the_daemon_that_runs_it() {
+    let env = vec![
+        (OsString::from("BLAZE_HOME"), OsString::from("/elsewhere")),
+        (OsString::from("PATH"), OsString::from("/usr/bin:/state/tools:/bin")),
+        (OsString::from("ZED"), OsString::from("z")),
+    ];
+    let tools = Path::new("/state/tools");
+    let given = script::reaching_blaze(env.clone(), tools, Some(Path::new("/home"))).unwrap();
+    assert_eq!(
+        given,
+        [
+            (OsString::from("BLAZE_HOME"), OsString::from("/home")),
+            (OsString::from("PATH"), OsString::from("/state/tools:/usr/bin:/bin")),
+            (OsString::from("ZED"), OsString::from("z")),
+        ]
+    );
+    let default = script::reaching_blaze(env, tools, None).unwrap();
+    assert_eq!(default[0], (OsString::from("BLAZE_HOME"), OsString::from("/elsewhere")));
+    assert_eq!(default[1].1, OsString::from("/state/tools:/usr/bin:/bin"));
+    let bare = script::reaching_blaze(Vec::new(), tools, None).unwrap();
+    assert_eq!(bare, [(OsString::from("PATH"), OsString::from("/state/tools"))]);
 }
 
 #[test]
@@ -2059,6 +2085,12 @@ struct MemFront {
 /// a build lowers them; a unit no other depends on is a root. Each registry package is checked
 /// to be reached only and each path package to be checked whole, as the test means them.
 fn front_of(pkgs: &[MemPkg<'_>]) -> MemFront {
+    front_sealed(pkgs, |_| false)
+}
+
+/// [`front_of`], with each package `sealed` says pinned as a build's planner pins it
+/// (`compile::pins`): a registry package and those under it, whose arenas the lowering seals.
+fn front_sealed(pkgs: &[MemPkg<'_>], sealed: impl Fn(&MemPkg<'_>) -> bool) -> MemFront {
     use blaze_units::query::{BuildConfig, Command, Invocation, Mount, Origin};
     let tree = blaze_query::MemTree::default();
     let paths: Vec<(String, String)> = pkgs
@@ -2168,7 +2200,10 @@ fn front_of(pkgs: &[MemPkg<'_>]) -> MemFront {
         files: &tree,
         root: view,
         host_cpu: None,
-        sealed: &blaze_lower::unsealed(&units),
+        sealed: &pkgs
+            .iter()
+            .map(|pkg| sealed(pkg).then(|| ContentId::of("blaze test pin", pkg.name.as_bytes())))
+            .collect::<Vec<_>>(),
     }, blaze_item_hash::reads::mark_boundaries, blaze_memo::Reads::Kept)
     .unwrap();
     MemFront { lowered, units }
@@ -3078,15 +3113,25 @@ fn a_warn_with_no_target_written_in_blaze_cargo_reaches_the_events_table() {
 
 /// A library that also lists a `staticlib` or `dylib` (tree-sitter-highlight's `crate-type =
 /// ["lib", "staticlib"]`) is built as the rlib its dependents link when the build only depends
-/// on it; asked for itself, or with no rlib to link, it is refused, naming the crate and kind.
+/// on it. Asked for itself (cubeb-coreaudio-rs' `cargo build`, run by cubeb-sys' CMake), or with
+/// no rlib to link, its `staticlib` is made ([`codegen::Makes::Static`]); its `dylib` is refused,
+/// naming the crate and kind.
 #[test]
-fn a_dependencys_staticlib_or_dylib_is_built_as_its_rlib_and_refused_where_asked_for() {
+fn a_dependencys_staticlib_or_dylib_is_built_as_its_rlib_and_a_staticlib_asked_for_is_made() {
     for kind in ["staticlib", "dylib"] {
         let mut lib = target("tree_sitter_highlight", "lib", "src/lib.rs");
         lib.kind = vec!["lib".to_owned(), kind.to_owned()];
         lib.crate_types = lib.kind.clone(); // clone: the test's target
         let dep = unit("registry+tree-sitter-highlight", lib, Mode::Build, &[]);
         assert_eq!(codegen::makes(&dep, false), Ok(codegen::Makes::Library), "{kind}");
+        let mut only = dep.clone(); // clone: the test's unit
+        only.target.kind = vec![kind.to_owned()];
+        only.target.crate_types = vec![kind.to_owned()];
+        if kind == "staticlib" {
+            assert_eq!(codegen::makes(&dep, true), Ok(codegen::Makes::Static));
+            assert_eq!(codegen::makes(&only, false), Ok(codegen::Makes::Static));
+            continue;
+        }
         let asked = codegen::makes(&dep, true).unwrap_err();
         assert!(
             asked.contains("`tree_sitter_highlight`") && asked.contains(&format!("`{kind}`"))
@@ -3094,9 +3139,6 @@ fn a_dependencys_staticlib_or_dylib_is_built_as_its_rlib_and_refused_where_asked
             "{asked}"
         );
         // Control: without its rlib there is nothing a dependent could link instead.
-        let mut only = dep.clone(); // clone: the test's unit
-        only.target.kind = vec![kind.to_owned()];
-        only.target.crate_types = vec![kind.to_owned()];
         let none = codegen::makes(&only, false).unwrap_err();
         assert!(none.contains("no `lib` or `rlib`"), "{none}");
     }
@@ -3480,7 +3522,7 @@ fn built_and_kept_of(
     let session = super::deps::session(&first, &reader, &stores_of(&reader), &macros, &[]).unwrap();
     ask_bodies_steps(&first);
     let _ = crate::serve::front_carry::bodies::take_refused();
-    let (kept, did) = super::deps::keep_bodies_of(&first, &all_in_view, &BodySessions::default(), &reader, Vec::new())
+    let (kept, did) = super::deps::keep_bodies_of(&first, &all_in_view, &BodySessions::default(), &stores_of(&reader), Vec::new())
         .unwrap_or_else(|error| panic!("the first build's keep: {}", error.what));
     let refused = crate::serve::front_carry::bodies::take_refused();
     assert!(
@@ -3533,7 +3575,7 @@ fn what_a_build_with_bodies_alike_but_for_their_names_left_is_kept_and_read_by_t
     // its entry.
     assert_eq!((ran[mir].hits, ran[mir].ran, ran[mir].refused), (0, 5, 0), "{ran:?}");
     let ran_steps: u64 = BODY_STEPS.iter().map(|&step| ran[step].ran).sum();
-    let (kept, did) = super::deps::keep_bodies_of(&first, &all_in_view, &BodySessions::default(), &reader, Vec::new()).unwrap();
+    let (kept, did) = super::deps::keep_bodies_of(&first, &all_in_view, &BodySessions::default(), &stores_of(&reader), Vec::new()).unwrap();
     assert_eq!(did.kept as u64, ran_steps, "every step run is kept: {did:?}");
     assert_eq!((did.refused, did.unkeyed), (0, 0), "{did:?}");
     assert_eq!((did.outside, did.in_macros, did.unmapped), (0, 0, 0), "{did:?}");
@@ -3558,7 +3600,7 @@ fn what_a_build_with_bodies_alike_but_for_their_names_left_is_kept_and_read_by_t
     let next = std::sync::Arc::new(alike_front(&ALIKE.replace("{ 3 }", "{ 4 }")));
     let session = super::deps::session(&next, &reader, &stores_of(&reader), &macros, &[]).unwrap();
     let krate = next.krate(0).unwrap();
-    let (_, served) = super::deps::serve_bodies_of(&next, krate, &all_in_view, &BodySessions::default(), &no_marks(), &reader).unwrap();
+    let (_, served) = super::deps::serve_bodies_of(&next, krate, &all_in_view, &BodySessions::default(), &no_marks(), &stores_of(&reader)).unwrap();
     assert_eq!((served.skipped, served.no_store), (false, false), "{served:?}");
     // Missed: `three`'s inference, its one owner's MIR and its borrow check. Served: every
     // other step the first build kept.
@@ -3593,10 +3635,10 @@ fn a_crate_is_served_and_a_run_kept_once_per_build() {
     assert_eq!(ask_bodies_steps(&first), 5);
     let ran = session.item_steps().unwrap();
     let ran_steps: u64 = BODY_STEPS.iter().map(|&step| ran[step].ran).sum();
-    let (kept, did) = super::deps::keep_bodies_of(&first, &all_in_view, &BodySessions::default(), &reader, Vec::new()).unwrap();
+    let (kept, did) = super::deps::keep_bodies_of(&first, &all_in_view, &BodySessions::default(), &stores_of(&reader), Vec::new()).unwrap();
     assert_eq!(did.kept as u64, ran_steps, "the MIR that reads a layout keeps its entry too: {did:?}");
     assert_eq!((did.refused, did.unkeyed), (0, 0), "{did:?}");
-    let (again, twice) = super::deps::keep_bodies_of(&first, &all_in_view, &BodySessions::default(), &reader, Vec::new()).unwrap();
+    let (again, twice) = super::deps::keep_bodies_of(&first, &all_in_view, &BodySessions::default(), &stores_of(&reader), Vec::new()).unwrap();
     assert_eq!((twice.kept, again.puts.len()), (0, 0), "a run is kept once: {twice:?}");
     for it in kept.puts {
         store.put(it.key, it.kind, &it.bytes).unwrap();
@@ -3606,9 +3648,9 @@ fn a_crate_is_served_and_a_run_kept_once_per_build() {
     let next = std::sync::Arc::new(alike_front(ALIKE));
     let _session = super::deps::session(&next, &reader, &stores_of(&reader), &macros, &[]).unwrap();
     let krate = next.krate(0).unwrap();
-    let (_, served) = super::deps::serve_bodies_of(&next, krate, &all_in_view, &BodySessions::default(), &no_marks(), &reader).unwrap();
+    let (_, served) = super::deps::serve_bodies_of(&next, krate, &all_in_view, &BodySessions::default(), &no_marks(), &stores_of(&reader)).unwrap();
     assert_eq!((served.skipped, served.served, served.missed), (false, did.kept, 0), "the control, the first serve: {served:?}");
-    let (_, served) = super::deps::serve_bodies_of(&next, krate, &all_in_view, &BodySessions::default(), &no_marks(), &reader).unwrap();
+    let (_, served) = super::deps::serve_bodies_of(&next, krate, &all_in_view, &BodySessions::default(), &no_marks(), &stores_of(&reader)).unwrap();
     assert_eq!((served.skipped, served.served), (true, 0), "a crate is served once a revision: {served:?}");
     });
 }
@@ -3633,7 +3675,7 @@ fn owners_served_whole(seed: u64) -> Result<(), String> {
     let next = std::sync::Arc::new(core_front(OWNERS));
     let session = super::deps::session(&next, &reader, &stores_of(&reader), &macros, &[]).unwrap();
     let krate = next.krate(0).unwrap();
-    let (_, did) = super::deps::serve_bodies_of(&next, krate, &all_in_view, &BodySessions::default(), &no_marks(), &reader)
+    let (_, did) = super::deps::serve_bodies_of(&next, krate, &all_in_view, &BodySessions::default(), &no_marks(), &stores_of(&reader))
         .map_err(|error| format!("the serve: {}", error.what))?;
     ask_bodies_steps(&next);
     let read = session.item_steps().unwrap();
@@ -3747,7 +3789,7 @@ fn leaks_never_stale(seed: u64) -> Result<(), String> {
     let next = std::sync::Arc::new(core_front(&edited));
     let served = super::deps::session(&next, &reader, &stores_of(&reader), &macros, &[]).unwrap();
     let krate = next.krate(0).unwrap();
-    super::deps::serve_bodies_of(&next, krate, &all_in_view, &BodySessions::default(), &no_marks(), &reader)
+    super::deps::serve_bodies_of(&next, krate, &all_in_view, &BodySessions::default(), &no_marks(), &stores_of(&reader))
         .map_err(|error| format!("the serve: {}", error.what))?;
     ask_bodies_steps(&next);
     let fresh = std::sync::Arc::new(core_front(&edited));
@@ -3807,7 +3849,7 @@ fn carried_serve(seed: u64) -> Result<bodies::Did, String> {
     let mut next = std::sync::Arc::new(core_front(OWNERS));
     let served = super::deps::session(&next, &reader, &stores_of(&reader), &macros, &[]).unwrap();
     let krate = next.krate(0).unwrap();
-    let (puts, first) = super::deps::serve_bodies_of(&next, krate, &all_in_view, &sessions, &marks, &reader)
+    let (puts, first) = super::deps::serve_bodies_of(&next, krate, &all_in_view, &sessions, &marks, &stores_of(&reader))
         .map_err(|error| format!("the first serve: {}", error.what))?;
     if first.session != Opened::New {
         return Err(format!("the first serve had a session already: {first:?}"));
@@ -3846,7 +3888,7 @@ fn carried_serve(seed: u64) -> Result<bodies::Did, String> {
     }
     // The commit took the crate's id of the first snapshot: taken again in the new one.
     let krate = next.krate(0).unwrap();
-    let (_, second) = super::deps::serve_bodies_of(&next, krate, &all_in_view, &sessions, &marks, &reader)
+    let (_, second) = super::deps::serve_bodies_of(&next, krate, &all_in_view, &sessions, &marks, &stores_of(&reader))
         .map_err(|error| format!("the second serve: {}", error.what))?;
     ask_bodies_steps(&next);
     super::deps::item_errors(&served).map_err(|error| format!("the served database's item store: {}", error.what))?;
@@ -3920,7 +3962,7 @@ fn served_past_lost_puts(seed: u64) -> Result<bodies::Did, String> {
         // Its puts are dropped: the loop never puts them. The crate taken in this snapshot: an
         // edit's commit took the last one's id.
         let krate = next.krate(0).unwrap();
-        let (_lost, did) = super::deps::serve_bodies_of(&next, krate, &all_in_view, &sessions, &marks, &reader)
+        let (_lost, did) = super::deps::serve_bodies_of(&next, krate, &all_in_view, &sessions, &marks, &stores_of(&reader))
             .map_err(|error| format!("serve {at}: {}", error.what))?;
         if at > 0 && did.session != Opened::Kept {
             return Err(format!("serve {at} did not serve from the kept session: {did:?}"));
@@ -4055,7 +4097,7 @@ fn renominal_never_stale(seed: u64, case: &Renominal, carried: bool) -> Result<(
         let mut next = std::sync::Arc::new(core_front(first_text));
         let served = super::deps::session(&next, &reader, &stores_of(&reader), &macros, &[]).unwrap();
         let krate = next.krate(0).unwrap();
-        let (puts, _) = super::deps::serve_bodies_of(&next, krate, &all_in_view, &sessions, &marks, &reader)
+        let (puts, _) = super::deps::serve_bodies_of(&next, krate, &all_in_view, &sessions, &marks, &stores_of(&reader))
             .map_err(|error| format!("the serve: {}", error.what))?;
         ask_bodies_steps(&next);
         let read = served.item_steps().unwrap();
@@ -4077,7 +4119,7 @@ fn renominal_never_stale(seed: u64, case: &Renominal, carried: bool) -> Result<(
             });
             // The commit took the crate's id of the first snapshot: taken again in the new one.
             let krate = next.krate(0).unwrap();
-            super::deps::serve_bodies_of(&next, krate, &all_in_view, &sessions, &marks, &reader)
+            super::deps::serve_bodies_of(&next, krate, &all_in_view, &sessions, &marks, &stores_of(&reader))
                 .map_err(|error| format!("the second serve: {}", error.what))?;
             ask_bodies_steps(&next);
         }
@@ -4220,7 +4262,7 @@ fn dep_renominal(seed: u64, case: &DepRenominal, carried: bool, renamed: bool) -
         let mut next = std::sync::Arc::new(two_crate_front(case.app, if carried { &dep_before } else { &dep_after }));
         let served = super::deps::session(&next, &reader, &stores_of(&reader), &macros, &[]).unwrap();
         let krate = next.krate(0).unwrap();
-        let (puts, _) = super::deps::serve_bodies_of(&next, krate, &all_in_view, &sessions, &marks, &reader)
+        let (puts, _) = super::deps::serve_bodies_of(&next, krate, &all_in_view, &sessions, &marks, &stores_of(&reader))
             .map_err(|error| format!("the serve: {}", error.what))?;
         let bodies = ask_bodies_steps(&next);
         let [infer, _, _] = BODY_STEPS;
@@ -4257,7 +4299,7 @@ fn dep_renominal(seed: u64, case: &DepRenominal, carried: bool, renamed: bool) -
             });
             // The commit took `app`'s crate id of the first snapshot: taken again in the new one.
             let krate = next.krate(0).unwrap();
-            super::deps::serve_bodies_of(&next, krate, &all_in_view, &sessions, &marks, &reader)
+            super::deps::serve_bodies_of(&next, krate, &all_in_view, &sessions, &marks, &stores_of(&reader))
                 .map_err(|error| format!("the second serve: {}", error.what))?;
             ask_bodies_steps(&next);
         }
@@ -4296,4 +4338,315 @@ fn a_dependencys_function_that_names_another_type_of_the_same_shape_reaches_the_
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// A crate is told finished at its last unit's compile, once, whatever order its units end in
+/// and however often a unit is told: so a build lets go of a dependency's solver caches as
+/// soon as no unit of it is left, not at the build's end (fifteen's cold build kept every
+/// dependency's until it was killed at 84 GiB, bcold45).
+#[test]
+fn a_crate_is_finished_at_its_last_units_compile() {
+    let of = [Some(7_u32), Some(9), None, Some(7), Some(7)];
+    let mut finishing = super::Finishing::new(&of);
+    assert_eq!(finishing.compiled(7), None, "two units of 7 are left");
+    assert_eq!(finishing.compiled(9), Some(9), "9 has one unit");
+    assert_eq!(finishing.compiled(7), None, "one unit of 7 is left");
+    assert_eq!(finishing.compiled(7), Some(7), "7's last unit");
+    assert_eq!(finishing.compiled(7), None, "7 is finished once");
+    assert_eq!(finishing.compiled(3), None, "3 has no unit");
+}
+
+/// A script's run is sized by the source its package holds outside its Rust targets, what
+/// the script compiles: C and C++ anywhere (`src/` too), and Rust only where no target's
+/// modules live (cubeb-sys' vendored backend, which its CMake builds with a nested `cargo
+/// build`); never its library's modules, its build script, or cargo's `tests/`, `benches/`
+/// and `examples/`, nor a file of another kind. A package whose library's modules are its
+/// root has no Rust of the script's.
+#[test]
+fn a_scripts_run_is_sized_by_the_source_its_package_holds_outside_its_rust_targets() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("cubeb-sys");
+    let write = |path: &str, bytes: usize| {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, vec![b'x'; bytes]).unwrap();
+    };
+    write("Cargo.toml", 1);
+    write("build.rs", 1 << 10);
+    write("src/lib.rs", 2 << 10);
+    write("src/ffi/mod.rs", 4 << 10);
+    write("src/glue.c", 8);
+    write("tests/it.rs", 16 << 10);
+    write("examples/e.rs", 32 << 10);
+    write("libcubeb/src/cubeb.c", 100);
+    write("libcubeb/include/cubeb.h", 200);
+    write("libcubeb/src/backend-rs/src/lib.rs", 400);
+    write("libcubeb/README.md", 64 << 10);
+    write(".git/objects/blob.c", 64 << 10);
+    write("target/debug/out.c", 64 << 10);
+    let at = root.to_string_lossy().into_owned();
+    let id = "registry+https://github.com/rust-lang/crates.io-index#cubeb-sys@0.38.0";
+    let script = target("build-script-build", "custom-build", &format!("{at}/build.rs"));
+    let units = Units {
+        graph: UnitGraph {
+            version: 1,
+            units: vec![
+                unit(id, script.clone(), Mode::Build, &[]),
+                unit(id, script, Mode::RunCustomBuild, &[0]),
+                unit(id, target("cubeb_sys", "lib", &format!("{at}/src/lib.rs")), Mode::Build, &[1]),
+            ],
+            roots: vec![2],
+        },
+        plans: vec![plan("-0001", &[]), plan("-0002", &[]), plan("-0003", &[])],
+        packages: vec![package(id, "cubeb-sys", &at)],
+        lock: None,
+        warnings: Vec::new(),
+        notes: Vec::new(),
+        target_dir: "/w/target".to_owned(),
+        build_dir: "/w/target".to_owned(),
+        finished: String::new(),
+        link_dirs: Vec::new(),
+        native: Vec::new(),
+    };
+    let run = &units.graph.units[1];
+    assert_eq!(super::native_source_bytes(run, &units), 8 + 100 + 200 + 400);
+
+    let mut flat = units.clone();
+    flat.graph.units[2].target.src_path = root.join("lib.rs");
+    write("lib.rs", 1);
+    assert_eq!(
+        super::native_source_bytes(&flat.graph.units[1], &flat),
+        8 + 100 + 200,
+        "a library whose modules are the package's root holds every `.rs` of it"
+    );
+    let mut none = units.clone();
+    none.packages[0].id = "another".to_owned();
+    assert_eq!(super::native_source_bytes(&none.graph.units[1], &none), 0, "no package: 0");
+}
+
+/// What [`finished_front`]'s `dep` is: many bodies to lower, infer and borrow check, a generic
+/// function and a trait with an impl its dependent instantiates.
+fn finished_dep() -> String {
+    let mut lib = String::from(
+        "#![no_std]\npub struct Pair { pub a: u32, pub b: u32 }\npub trait Sum { fn sum(&self) -> u32; }\n\
+         impl Sum for Pair { fn sum(&self) -> u32 { self.a + self.b } }\n\
+         pub fn both<T: Copy>(x: T) -> (T, T) { (x, x) }\n",
+    );
+    for at in 0..2000 {
+        lib.push_str(&format!(
+            "pub fn f{at}(x: u32) -> u32 {{ let p = Pair {{ a: x, b: {at} }}; let (l, r) = both(p.a); l + r + p.sum() }}\n"
+        ));
+    }
+    lib
+}
+
+/// `app` (unit 0, a path package) on the registry package `dep` (unit 1) on minicore (unit 2),
+/// both registry packages sealed as a build's planner pins them.
+fn finished_front(app: &str, dep: &str) -> blaze_lower::Lowered {
+    let mini =
+        test_utils::MiniCore::from_flags(MINI.iter().copied()).source_code(test_utils::MiniCore::RAW_SOURCE);
+    let pkgs = [
+        MemPkg { name: "app", path: true, lib: app, deps: &[(1, "dep"), (2, "core")] },
+        MemPkg { name: "dep", path: false, lib: dep, deps: &[(2, "core")] },
+        MemPkg { name: "mini", path: false, lib: &mini, deps: &[] },
+    ];
+    let mut lowered = front_sealed(&pkgs, |pkg| !pkg.path).lowered;
+    let mut edit = lowered.served_db().edit();
+    blaze_item_hash::identity::give_build(&mut edit, super::deps::front_end().unwrap());
+    _ = edit.commit();
+    lowered
+}
+
+/// What an arena holds once anything is in it: its lanes' first blocks (`blaze_memo`'s arena
+/// takes whole blocks), whatever its entries' bytes.
+const ARENA_FIRST_BLOCKS: usize = 2 << 20;
+
+/// The inference, MIR and borrow check of every body of unit `unit`'s crate.
+fn ask_bodies_of(lowered: &blaze_lower::Lowered, unit: usize) -> usize {
+    use hir_ty::db::HirDatabase as _;
+    let db = lowered.db();
+    let krate = lowered.krate(unit).unwrap();
+    blaze_memo::attach(db, || {
+        let bodies = hir_def::nameres::demand::crate_body_owners(db, krate);
+        for &def in &bodies {
+            let _ = hir_ty::InferenceResult::of(db, def);
+            let _ = db.mir_body(hir_ty::InferBodyId::DefWithBodyId(def));
+            let _ = hir_ty_borrowck::borrowck(db, def);
+        }
+        bodies.len()
+    })
+}
+
+/// Bytes the arena of unit `unit`'s crate holds in `lowered`'s snapshot.
+fn arena_bytes(lowered: &blaze_lower::Lowered, unit: usize) -> usize {
+    use blaze_memo::Id as _;
+    let db = lowered.db();
+    let krate = lowered.krate(unit).unwrap();
+    blaze_memo::Database::memo(db).held_in(krate.gid().arena()).expect("the crate's arena is held")
+}
+
+const FINISHED_APP: &str = "#![no_std]\npub fn caller(x: u32) -> u32 { use dep::Sum; let p = dep::Pair { a: x, b: 2 }; dep::f7(x) + dep::both(x).1 + p.sum() }\n";
+
+/// A sealed dependency every unit of which compiled is served from the image a mid-build store
+/// writes of it (`deps::store_finished`, then the serve of its units: what a job's writer does
+/// once the finished crates' arenas hold enough, `unit::Swap`): its arena goes from what its
+/// lowered bodies held to about its image's size, and stays there while its dependent is
+/// checked, and the dependent's inference and MIR are those of a database that never served
+/// it. Without the store the serve finds no image and the crate stays lowered; without
+/// `Lowered::forget` the serve does not ask the store for a crate it holds lowered.
+#[test]
+fn a_finished_dependency_is_served_from_the_image_written_mid_build_and_lets_go_of_its_bodies() {
+    let mut sim = blaze_core::sim::Sim::new(5, blaze_core::sim::Faults::default());
+    let store = super::deps::tests::opened(&mut sim);
+    super::deps::tests::as_task(&mut sim, || {
+        let reader = store.reader();
+        let macros = super::deps::tests::no_macros();
+        let build = super::deps::front_end().unwrap();
+        let mode = hir_def::deps::Mode::Serve;
+        let dep_lib = finished_dep();
+        let mut lowered = finished_front(FINISHED_APP, &dep_lib);
+        let mut session = super::deps::session(&lowered, &reader, &stores_of(&reader), &macros, &[]).unwrap();
+        let crates = [lowered.krate(0).unwrap(), lowered.krate(1).unwrap()];
+        let dep_key = crates[1].key(lowered.db());
+        assert!(hir_def::deps::sealed(lowered.db(), crates[1]), "`dep` is pinned, so sealed");
+        let served = super::deps::images(&mut lowered, &crates, build, &mut session, mode)
+            .unwrap()
+            .expect("a cold front end keys its crates");
+        assert_eq!(served.hits, Vec::new(), "a cold store");
+        let kept = super::deps::Kept { served, mode };
+        // `dep`'s units compiled: its bodies inferred, lowered to MIR and borrow checked.
+        let bodies = ask_bodies_of(&lowered, 1);
+        assert!(bodies >= 2000, "{bodies} bodies");
+        let lowered_bytes = arena_bytes(&lowered, 1);
+
+        let stored = super::deps::store_finished(&lowered, &kept, &mut session, &[dep_key]).unwrap();
+        assert_eq!(&stored.written[..], &[dep_key], "refused: {:?}", stored.refused);
+        let image_bytes = super::deps::tests::made_bytes(&session);
+        assert!(image_bytes > 0, "the image is held for the serve");
+        let crates = [lowered.krate(0).unwrap(), lowered.krate(1).unwrap()];
+        let again = super::deps::images(&mut lowered, &crates, build, &mut session, mode)
+            .unwrap()
+            .expect("`dep`'s key is forgotten, so it is walked again");
+        assert_eq!(again.hits, [dep_key], "`dep` is read from the image just written");
+        assert!(hir_def::deps::is_served(lowered.db(), lowered.krate(1).unwrap()));
+        let served_bytes = arena_bytes(&lowered, 1);
+
+        // Its dependent checked over it.
+        assert_eq!(ask_bodies_steps(&lowered), 1, "`app` has one body");
+        let checked_bytes = arena_bytes(&lowered, 1);
+        let steps = steps_of(&lowered, "caller");
+        assert!(steps.iter().all(Option::is_some), "`caller` is inferred and lowered: {steps:?}");
+        eprintln!(
+            "dep arena: lowered {lowered_bytes} B, served {served_bytes} B, after app's check {checked_bytes} B; image {image_bytes} B"
+        );
+        assert!(
+            checked_bytes * 8 < lowered_bytes,
+            "served, `dep`'s arena holds {checked_bytes} B after its dependent's check, of the {lowered_bytes} B it held lowered"
+        );
+        assert!(
+            checked_bytes <= 2 * image_bytes + ARENA_FIRST_BLOCKS,
+            "served, `dep`'s arena holds {checked_bytes} B, about its image's {image_bytes} B"
+        );
+
+        // The oracle: a database of the same tree that never served `dep`.
+        let fresh = finished_front(FINISHED_APP, &dep_lib);
+        let _fresh = super::deps::session(&fresh, &reader, &stores_of(&reader), &macros, &[]).unwrap();
+        ask_bodies_steps(&fresh);
+        assert_eq!(steps, steps_of(&fresh, "caller"), "`caller` over the served `dep` is `caller` over the lowered one");
+        drop((session, lowered));
+    });
+}
+
+/// A served crate whose arena regrew (its bodies lowered again in it, as a later unit's
+/// codegen of its generics asks) is renewed (`unit::renew_served`, what a swap past half the
+/// memory does to served crates that regrew, `unit::Swap::regrown`): its arena
+/// goes back to what its image holds, it stays served, and its dependent's inference and MIR
+/// are those of a database that never served it. Without the renewal the regrown bodies stay
+/// in its arena.
+#[test]
+fn a_served_dependency_whose_arena_regrew_is_renewed_and_lets_go_of_what_it_regrew() {
+    use blaze_memo::Id as _;
+    let mut sim = blaze_core::sim::Sim::new(7, blaze_core::sim::Faults::default());
+    let store = super::deps::tests::opened(&mut sim);
+    super::deps::tests::as_task(&mut sim, || {
+        let reader = store.reader();
+        let macros = super::deps::tests::no_macros();
+        let build = super::deps::front_end().unwrap();
+        let mode = hir_def::deps::Mode::Serve;
+        let dep_lib = finished_dep();
+        let mut lowered = finished_front(FINISHED_APP, &dep_lib);
+        let mut session = super::deps::session(&lowered, &reader, &stores_of(&reader), &macros, &[]).unwrap();
+        let crates = [lowered.krate(0).unwrap(), lowered.krate(1).unwrap()];
+        let dep_key = crates[1].key(lowered.db());
+        let served = super::deps::images(&mut lowered, &crates, build, &mut session, mode).unwrap().unwrap();
+        let kept = super::deps::Kept { served, mode };
+        ask_bodies_of(&lowered, 1);
+        let stored = super::deps::store_finished(&lowered, &kept, &mut session, &[dep_key]).unwrap();
+        assert_eq!(&stored.written[..], &[dep_key], "refused: {:?}", stored.refused);
+        let crates = [lowered.krate(0).unwrap(), lowered.krate(1).unwrap()];
+        let again = super::deps::images(&mut lowered, &crates, build, &mut session, mode).unwrap().unwrap();
+        assert_eq!(again.hits, [dep_key]);
+        let served_bytes = arena_bytes(&lowered, 1);
+
+        // A later unit asks `dep`'s bodies again: lowered in the served crate's arena.
+        let bodies = ask_bodies_of(&lowered, 1);
+        assert!(bodies >= 2000, "{bodies} bodies");
+        let regrown_bytes = arena_bytes(&lowered, 1);
+        assert!(regrown_bytes > 8 * served_bytes, "regrown {regrown_bytes} B, served {served_bytes} B");
+
+        super::renew_served(&mut lowered, &[dep_key], 1);
+        let dep = lowered.krate(1).unwrap();
+        assert!(hir_def::deps::is_served(lowered.db(), dep), "a renewed crate stays served");
+        assert_eq!(dep.key(lowered.db()), dep_key);
+        let renewed_bytes =
+            blaze_memo::Database::memo(lowered.db()).held_in(dep.gid().arena()).unwrap_or(0);
+        assert!(
+            renewed_bytes <= served_bytes,
+            "renewed, `dep`'s arena holds {renewed_bytes} B, served it held {served_bytes} B, regrown {regrown_bytes} B"
+        );
+
+        // Its dependent checked over the renewed crate, against a database that never served it.
+        assert_eq!(ask_bodies_steps(&lowered), 1, "`app` has one body");
+        let after_bytes = arena_bytes(&lowered, 1);
+        eprintln!("dep arena: served {served_bytes} B, regrown {regrown_bytes} B, renewed {renewed_bytes} B, after app's check {after_bytes} B");
+        assert!(
+            after_bytes <= served_bytes + ARENA_FIRST_BLOCKS && after_bytes * 4 < regrown_bytes,
+            "after `app`'s check the renewed `dep` holds {after_bytes} B: served {served_bytes} B, regrown {regrown_bytes} B"
+        );
+        let steps = steps_of(&lowered, "caller");
+        assert!(steps.iter().all(Option::is_some), "`caller` is inferred and lowered: {steps:?}");
+        let fresh = finished_front(FINISHED_APP, &dep_lib);
+        let _fresh = super::deps::session(&fresh, &reader, &stores_of(&reader), &macros, &[]).unwrap();
+        ask_bodies_steps(&fresh);
+        assert_eq!(steps, steps_of(&fresh, "caller"), "`caller` over the renewed `dep` is `caller` over the lowered one");
+        drop((session, lowered));
+    });
+}
+
+/// A swap pays once the finished crates' arenas reach the floor and either outweigh every other
+/// arena or the daemon holds half its memory: bcold58's census at 15.5 GiB of arenas had 5.3
+/// GiB finished against 7.6 GiB still compiling, so the first rule alone never asked a second
+/// swap, and bcold57 was killed at 84 GiB with 21 GiB of arenas. The control: the same arenas
+/// under half the memory ask none, and no pressure asks one below the floor.
+#[test]
+fn a_daemon_past_half_its_memory_serves_its_finished_dependencies_whatever_the_crates_still_compiling_hold() {
+    const GIB: usize = 1 << 30;
+    let memory = 84u64 << 30;
+    let floor = super::SERVE_FINISHED_GIB * GIB;
+    let (finished, all) = (5 * GIB + GIB / 3, 15 * GIB + GIB / 2);
+    assert!(!super::Swap::pays(floor, finished, all, 30 << 30, memory), "under half the memory");
+    assert!(super::Swap::pays(floor, finished, all, 42 << 30, memory), "at half the memory");
+    assert!(super::Swap::pays(floor, finished, all, 60 << 30, memory), "past half the memory");
+    assert!(!super::Swap::pays(floor, 3 * GIB, all, 80 << 30, memory), "below the floor");
+    assert!(super::Swap::pays(floor, 6 * GIB, 11 * GIB, 0, memory), "more than every other arena");
+    assert!(super::Swap::pays(0, 0, all, 0, memory), "a floor of 0 swaps each crate");
+    // Served crates that regrew are renewed past half the memory, with or beside finished ones
+    // (bcold66: 13.9 GiB of served arenas at 513 units left, 0.4 finished).
+    assert!(super::Swap::renews(floor, GIB / 2, 11 * GIB, 63 << 30, memory), "regrown past half the memory");
+    assert!(super::Swap::renews(floor, 3 * GIB, GIB, 42 << 30, memory), "finished and regrown reach the floor");
+    assert!(!super::Swap::renews(floor, GIB / 2, 11 * GIB, 30 << 30, memory), "under half the memory");
+    assert!(!super::Swap::renews(floor, GIB, 2 * GIB, 60 << 30, memory), "under the floor");
+    assert!(super::Swap::renews(floor, GIB, GIB + GIB / 2, 64 << 30, memory), "half the floor past three quarters");
+    assert!(!super::Swap::renews(floor, 5 * GIB, 0, 70 << 30, memory), "nothing regrew");
+    assert!(!super::Swap::renews(0, 0, 11 * GIB, 70 << 30, memory), "a floor of 0 renews nothing");
 }

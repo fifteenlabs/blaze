@@ -1873,22 +1873,16 @@ fn accept_until_stopped(
         if fds[1].revents != 0 {
             return Some(Done::Unlistened);
         }
-        match listener.accept() {
-            Ok(socket) => {
-                if let Err(error) = socket.set_nonblocking(false) {
-                    return failed(error);
-                }
+        match listener.accept(|socket| socket.set_nonblocking(false)) {
+            Ok(Some(socket)) => {
                 if shared.done.push(Told::Accepted { listen, tag, socket }).is_err() {
                     return None;
                 }
             }
+            // A connection whose peer is gone, dropped; the listen goes on.
+            Ok(None) => {}
             Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock
-                        | io::ErrorKind::Interrupted
-                        | io::ErrorKind::ConnectionAborted
-                ) => {}
+                if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
             Err(error) => return failed(error),
         }
     }

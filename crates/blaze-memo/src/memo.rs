@@ -183,6 +183,11 @@ pub enum Plant {
     /// unset), not in `Slot::borrow`: that is given the borrowed arena's id alone, neither its
     /// seal nor the session's plant.
     SealedSkipsBorrow,
+    /// A run that reaches itself before it reaches its cycle's head looks for its last round's
+    /// value only in its own book, which is new each round (`task::reenter`): it starts every
+    /// round from the initial value, and a member whose value differs from it is counted as
+    /// moved in every round, so its head never settles.
+    ReenterOwnBookOnly,
 }
 
 /// What every snapshot of a session shares.
@@ -537,6 +542,14 @@ impl Memo {
     /// Whether a query has run on this snapshot ([`Memo::note_run`]).
     pub fn has_run(&self) -> bool {
         self.ran.load(Ordering::Relaxed)
+    }
+
+    /// Bytes arena `arena` holds (its entries, trie, read lists and interned values), `None`
+    /// where this snapshot does not hold that arena (a dead id): what a driver weighs one
+    /// crate's arena by, to choose when serving it from its image is worth what that commit
+    /// drops.
+    pub fn held_in(&self, arena: ArenaId) -> Option<usize> {
+        self.try_slot(arena).map(Slot::held)
     }
 
     /// Bytes the arenas hold, the spill table's included.

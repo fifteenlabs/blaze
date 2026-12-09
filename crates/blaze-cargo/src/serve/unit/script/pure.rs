@@ -29,7 +29,9 @@ use blaze_usercode::{
     run::Value,
 };
 
-use super::{Of, compile_of, inherited, named_program, outside, run_roots, script_unit};
+use super::{
+    Of, compile_of, inherited, named_program, outside, reaching_blaze, run_roots, script_unit,
+};
 use crate::serve::{
     unit::{Job, UnitReader, error::UnitError},
     work::RunPuts,
@@ -294,6 +296,8 @@ fn run_of(job: &Job, run: usize) -> Result<(bs::Unit, Vec<(OsString, OsString)>)
         .map_err(|what| ApiError::new(what, Some(format!("the build script of unit {run}"))))?;
     // As `prepare` starts the run in it, so the pure key reads what the run is given.
     let env = inherited(&job.input.config.invocation.env, job.plan(run)?, !outside(job, run));
+    let env = reaching_blaze(env, &job.shared.tools, job.shared.home.as_deref())
+        .map_err(|what| ApiError::new(what, Some(unit.package.descr())))?;
     Ok((unit, env))
 }
 

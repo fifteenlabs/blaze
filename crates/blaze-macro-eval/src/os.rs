@@ -231,6 +231,9 @@ pub(crate) struct Os<'a> {
     cwd_real: Option<Option<String>>,
     /// The directories it may read, found on its first path.
     roots: Option<files::Roots>,
+    /// Where the daemon keeps the packages it fetches (`blaze_manifest::home::sources`), when
+    /// it does: a package fetched from git may read its own checkout ([`Os::with_sources`]).
+    sources: Option<&'a str>,
     fds: Vec<files::Slot>,
     streams: Vec<files::Stream>,
     trace: Trace,
@@ -265,6 +268,7 @@ impl<'a> Os<'a> {
             cwd,
             cwd_real: None,
             roots: None,
+            sources: None,
             fds: Vec::new(), // alloc: none until the first open, then each slot reused
             streams: Vec::new(), // alloc: none until the first `opendir`, then reused
             trace: Trace::default(),
@@ -287,6 +291,16 @@ impl<'a> Os<'a> {
     /// module's glue enters `cwd` before its macro runs.
     pub(crate) fn wasm_in(env: &'a Env, cwd: &'a str) -> Os<'a> {
         Os { refusal_stops: true, ..Os::in_dir(env, cwd) }
+    }
+
+    /// With the daemon's fetched packages at `sources`: a calling crate of a package fetched
+    /// from git may read the whole checkout it is in, as cargo's build of it can (its
+    /// workspace's other directories: gpui-component's `icon_named!` lists the icons in
+    /// `crates/ui/../assets`), where before it could read its own package's directory alone.
+    /// A checkout is of one commit, so what it holds is fixed by `CARGO_MANIFEST_DIR`, which
+    /// keys the expansion.
+    pub(crate) fn with_sources(self, sources: Option<&'a str>) -> Os<'a> {
+        Os { sources, ..self }
     }
 
     /// Whether `func` is one of the shims: an extern function of a known name (its

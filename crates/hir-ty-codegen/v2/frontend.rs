@@ -1821,8 +1821,17 @@ fn code_of(db: &Db, hashes: &HashSource, kind: &Kind) -> Result<CodeHash, String
     let shim = |tag: u8, adapted: Option<FunctionId>| -> Result<CodeHash, String> {
         let mut hasher = Hasher::new(SHIM_DOMAIN);
         hasher.update(&[tag]);
-        if let Some(func) = adapted {
-            hasher.id(&hashes.code(db, Body::Item(func.into()))?.0);
+        match adapted {
+            // A trait's method declared with no body (`<dyn Display as Display>::fmt` as a fn
+            // pointer) is reified as a call through the receiver's vtable: the shim's code is
+            // that of its signature, which the method's item key holds, as there is no body.
+            Some(func) if !FunctionSignature::of(db, func).has_body() => {
+                hasher.part(b"declared").id(&blaze_items::item_key(db, ItemId::Function(func)).0);
+            }
+            Some(func) => {
+                hasher.id(&hashes.code(db, Body::Item(func.into()))?.0);
+            }
+            None => {}
         }
         Ok(CodeHash(hasher.finish()))
     };

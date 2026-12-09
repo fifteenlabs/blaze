@@ -8,10 +8,25 @@
 //! each instance. Nor is what no Rust static holds (wasi-libc's data, the heap): only what a
 //! static of the macro's own crates holds, or points to, is its state.
 //!
+//! Nor is a `thread_local!`'s storage ([`is_thread_local_storage`]): each expansion runs as on
+//! a thread of its own, as rust-analyzer's proc-macro server and rustc's cross-thread strategy
+//! run each, so a macro's thread-locals start each call as std's initialiser makes them and
+//! never make it keep state between calls. proc-macro2 with `span-locations` keeps its
+//! fallback parser's `SOURCE_MAP` in one and grows it on every `str::parse` of a `TokenStream`:
+//! carried, every crate whose graph enables the feature would run each derive's session's
+//! earlier calls again before every call.
+//!
 //! A module with no list, an entry of a crate the macro crate does not reach, or one that names
 //! no static of it, is refused at load: none is run as if it kept no state.
 
 use std::ops::Range;
+
+/// Whether the static at `path` is the storage std's `thread_local!` declares for one
+/// thread-local on a target without threads (wasm32-wasip1): `__RUST_STD_INTERNAL_VAL`, in the
+/// block the macro's expansion makes.
+pub(crate) fn is_thread_local_storage(path: &str) -> bool {
+    path.rsplit("::").next() == Some("__RUST_STD_INTERNAL_VAL")
+}
 
 use base_db::{Crate, Db};
 use blaze_format::leb;
@@ -134,11 +149,15 @@ impl List {
     }
 }
 
-/// A watched static: which, its path as errors name it, and its records' range of
-/// [`Statics::records`].
+/// A watched static: which, by its item key, its path as errors name it, and its records' range
+/// of [`Statics::records`].
 #[derive(Debug)]
 pub(crate) struct Watched {
-    pub(crate) id: StaticId,
+    /// By its key, as the module's list names it: an id of it would die with its crate's arena,
+    /// which a write to the crate renews (a proc-macro crate's, when its expanders are given),
+    /// while the module and so this list are kept across snapshots. Each run finds it in the
+    /// snapshot that runs it ([`Statics::id`]).
+    pub(crate) key: ItemKey,
     pub(crate) path: Box<str>,
     pub(crate) records: Range<usize>,
 }
@@ -217,11 +236,15 @@ impl Statics {
                     ));
                 }
             };
+            let path = blaze_items::key::path(db, ItemId::Static(id));
+            if is_thread_local_storage(&path) {
+                continue;
+            }
             let start = statics.records.len();
             statics.records.extend_from_slice(&list.records[records.clone()]);
             statics.watched.push(Watched {
-                id,
-                path: blaze_items::key::path(db, ItemId::Static(id)).into_boxed_str(),
+                key: ItemKey(*item),
+                path: path.into_boxed_str(),
                 records: start..statics.records.len(),
             });
         }
@@ -274,15 +297,26 @@ impl Statics {
         false
     }
 
-    /// Where `bytes` of watched static `id`, as [`Statics::read`] gives them, are written: each
-    /// record's address and its part of the bytes. `None` when `id` is not watched or the bytes
-    /// are not its size.
+    /// The static watched static `at` is in `db`'s snapshot, found by its key: `None` where
+    /// the snapshot has no static of that key.
+    pub(crate) fn id(&self, db: &Db, at: usize) -> Option<StaticId> {
+        match blaze_items::key::resolve(db, self.watched[at].key) {
+            Some(Resolved::Item(ItemId::Static(id))) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Where `bytes` of static `id` of `db`'s snapshot, as [`Statics::read`] gives them, are
+    /// written: each record's address and its part of the bytes. `None` when `id` is not
+    /// watched or the bytes are not its size.
     pub(crate) fn places<'b>(
         &self,
+        db: &Db,
         id: StaticId,
         bytes: &'b [u8],
     ) -> Option<impl Iterator<Item = (u32, &'b [u8])> + use<'_, 'b>> {
-        let at = self.watched.iter().position(|it| it.id == id)?;
+        let key = blaze_items::item_key(db, ItemId::Static(id));
+        let at = self.watched.iter().position(|it| it.key == key)?;
         (self.span(at).len() == bytes.len()).then(|| {
             let mut offset = 0;
             self.records[self.watched[at].records.clone()].iter().map(move |&(addr, len)| {
